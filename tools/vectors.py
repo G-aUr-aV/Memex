@@ -12,9 +12,9 @@ that text or the model changes. Every failure raises Unavailable, and the caller
 import array
 import base64
 import hashlib
+import http.client
 import json
 import math
-import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -58,20 +58,31 @@ def prefixes(model: str):
 
 def embed(cfg: dict, texts, timeout) -> list:
     """Unit-length vectors for texts, in order."""
-    req = urllib.request.Request(endpoint(cfg), data=json.dumps({"model": cfg["model"], "input": list(texts)}).encode(),
+    texts = list(texts)
+    req = urllib.request.Request(endpoint(cfg), data=json.dumps({"model": cfg["model"], "input": texts}).encode(),
                                  headers={"Content-Type": "application/json"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
     try:
         with opener.open(req, timeout=float(timeout)) as r:
-            vecs = json.load(r).get("embeddings")
-    except (OSError, ValueError, urllib.error.URLError) as e:
+            data = json.load(r)
+    except (OSError, ValueError, http.client.HTTPException) as e:
         reason = getattr(e, "reason", None) or e
         raise Unavailable(f"no answer from the local embeddings server at {cfg['url']} ({reason})")
-    if not isinstance(vecs, list) or len(vecs) != len(texts) or not all(vecs):
-        raise Unavailable(f"the local embeddings server returned no vectors for model {cfg['model']!r}")
+    vecs = data.get("embeddings") if isinstance(data, dict) else None
+    invalid = Unavailable(f"the local embeddings server returned invalid vectors for model {cfg['model']!r}")
+    if not isinstance(vecs, list) or len(vecs) != len(texts):
+        raise invalid
     out = []
     for x in vecs:
-        norm = math.sqrt(sum(a * a for a in x)) or 1.0
+        if (not isinstance(x, list) or not x or (out and len(x) != len(out[0]))
+                or any(type(a) not in (int, float) for a in x)):
+            raise invalid
+        try:
+            norm = math.hypot(*x)
+        except OverflowError:
+            raise invalid from None
+        if not math.isfinite(norm) or norm == 0:
+            raise invalid
         out.append(array.array("f", [a / norm for a in x]))
     return out
 

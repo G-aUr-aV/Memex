@@ -12,6 +12,7 @@ Notable changes to the Memex framework. The format follows [Keep a Changelog](ht
 - **Search says when Memex probably has no answer.** If even the best page has under half of the query's terms, the result says so and each hit shows how many terms it has. Superseded and archived pages are listed below current ones and labelled.
 
 ### Fixed
+- Fall back to keyword search when the local embedding service returns malformed, non-finite or zero-norm vectors.
 - **Recall never shows half a command as a whole one.** A `recall:` line over 240 characters is cut at a word and ends in `…` (it used to stop mid-word with no mark), and a block over its 14 lines says how many were cut.
 - **`memex audit` counts a recalled page as read only when `memex read` printed it after it was shown.** A search that mentioned it, a failed read, an earlier read or its name inside another command no longer count. The three fix lists are worded as leads, and queries, capture titles and paths taken from transcripts are redacted in the terminal, `--json` and the saved report.
 - **Secrets are screened at both doors.** `memex capture` scans `--source`, `--project` and `--target` as well as the note, and `memex file` refuses an inbox item with a likely secret before it reaches `raw/`, leaving it in `inbox/` and naming only the kind.

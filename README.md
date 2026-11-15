@@ -241,7 +241,7 @@ Settings live in `.memex/vault.json` (`recall`, `harvest`, `backup`, `search`).
 2. Compare on your own vault before switching: add queries to `meta/audit/search-benchmark.tsv` (`query<TAB>page title<TAB>kind`, with `-` as the page for a query the wiki can't answer), and `memex audit` reports both engines' top-1 and top-3 hits, no-answer queries answered anyway, and median and p95 time. Try one query with `memex search --engine hybrid <terms>`.
 3. If hybrid finds what keywords miss, loses nothing and is fast enough, set `"search": {"engine": "hybrid"}` in `.memex/vault.json`.
 
-Whenever the model can't be reached or the vector index is out of date, search says so on stderr and returns the keyword results. Exact titles and aliases still come first, superseded and archived pages go below current ones, and when even the best page has under half of the query's terms the result says the query may not be in Memex. Recall and the capture duplicate gate always use keywords.
+Whenever the model can't be reached, returns invalid embeddings, or the vector index is out of date, search says so on stderr and returns the keyword results. Exact titles and aliases still come first, superseded and archived pages go below current ones, and when even the best page has under half of the query's terms the result says the query may not be in Memex. Recall and the capture duplicate gate always use keywords.
 
 ## How it works
 

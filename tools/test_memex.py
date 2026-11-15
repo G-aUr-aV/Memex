@@ -834,13 +834,15 @@ class TestRetrieval(Sandbox):
     def test_hybrid_search_fuses_meaning_and_falls_back_to_keywords(self):
         concepts = (("idempotency", "deduplicating", "twice", "charging"), ("storm", "amplifying", "overload"))
         seen = []
+        response_override = None
 
         class Embeddings(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 seen.append((self.path, body["model"], len(body["input"])))
                 vecs = [[float(any(w in t.lower() for w in c)) for c in concepts] + [0.1] for t in body["input"]]
-                data = json.dumps({"embeddings": vecs}).encode()
+                response = {"embeddings": vecs} if response_override is None else response_override
+                data = json.dumps(response).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -884,6 +886,15 @@ class TestRetrieval(Sandbox):
             out = self.memex("search", "--engine", "hybrid", "amplifying", "storm", "--limit", "9").stdout
             self.assertIn("concepts/Load Shedding.md", out)  # a page added since the index was built is embedded now
             self.assertEqual(len(seen), calls + 2)  # the new page, then the query
+            for response_override in ([], {"embeddings": [5]}, {"embeddings": [["invalid"]]},
+                                      {"embeddings": [[True]]}, {"embeddings": [[float("nan")]]},
+                                      {"embeddings": [[0.0, 0.0, 0.0]]}):
+                with self.subTest(response=response_override):
+                    r = self.memex("search", "--engine", "hybrid", "idempotency")
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn("returned invalid vectors", r.stderr)
+                    self.assertIn("used keyword search", r.stderr)
+                    self.assertIn(PAGE, r.stdout)
             server.shutdown()
             server.server_close()
             r = self.memex("search", "--engine", "hybrid", "idempotency")  # model gone: keywords, no failure
