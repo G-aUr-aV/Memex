@@ -7,7 +7,7 @@ Thanks for helping improve the framework. This repo is the Memex framework: it h
 - For anything bigger than a fix, open an issue first so we can agree on the approach.
 
 ## Working with a coding agent
-The repo's `CLAUDE.md` / `AGENTS.md` is a developer guide for the framework. The wiki schema itself is `schema/AGENTS.md.tmpl`, which is rendered into vaults. Test your change against your own vault with `memex sync`.
+The repo's `CLAUDE.md` / `AGENTS.md` is a developer guide for the framework. The wiki schema itself is `schema/AGENTS.md.tmpl`, which is rendered into vaults. Test with a temporary vault containing invented data. Run `memex sync` from that temporary vault when checking setup or integration changes.
 
 ## Ground rules
 - **Standard-library Python only**, 3.9 or newer, on macOS and Linux. Don't add dependencies to the core tools.
@@ -20,7 +20,8 @@ The repo's `CLAUDE.md` / `AGENTS.md` is a developer guide for the framework. The
 ## Checks
 ```bash
 python3 tools/test_memex.py   # layout, git safety, sync, domains, guard, CLI, integration (temporary copies, fake HOME)
-bash -n setup.sh tools/setup-qmd.sh
+bash -n setup.sh
+bash -n tools/setup-qmd.sh
 ```
 CI runs these on every push and pull request.
 
