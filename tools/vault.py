@@ -423,6 +423,13 @@ def commit(v: Path, message: str, force=False, check_lint=True, sync_remote=True
             result = f"committed {stat[0]}" + (f" ({stat[-1].strip()})" if len(stat) > 1 else "")
             if merging:
                 remote.save(v, conflict=[], last_error="")
+        if selected is not None:
+            # A scoped commit that names the log but not the run's new pages stalls every later inbox run.
+            left = [e[3:] for e in ml.git(v, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames",
+                                          "--", "wiki", "raw").stdout.split("\0") if len(e) > 3]
+            if left:
+                result += (f"; warning: --only left out {len(left)} new or changed wiki/raw file(s): "
+                           + ", ".join(left[:5]) + (" …" if len(left) > 5 else ""))
     cfg = remote.settings(v)
     if sync_remote and cfg and cfg["auto"]:
         try:

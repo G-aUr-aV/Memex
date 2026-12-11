@@ -258,6 +258,17 @@ class TestGitSafety(Sandbox):
             self.git("reset", "-q", "--", "inbox/Unrelated Staged.md")
             staged.unlink(missing_ok=True)
 
+    def test_scoped_commit_warns_about_wiki_and_raw_files_it_left_out(self):
+        named, left = "raw/learning/2026-10-04 Named.md", "raw/learning/2026-10-04 Forgotten.md"
+        for name in (named, left):
+            (self.V / name).write_text("---\ntitle: Scoped Source\ndomain: learning\nsource_type: capture\n---\nA fact.\n")
+        r = self.memex("commit", "inbox: named only", "--only", named)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"warning: --only left out 1 new or changed wiki/raw file(s): {left}", r.stdout)
+        r = self.memex("commit", "inbox: the rest", "--only", left)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("warning", r.stdout)
+
     def test_scoped_commit_includes_indexes_and_tracked_inbox_removal(self):
         self.memex("capture", "--title", "Scoped Filed", "--domain", "learning", stdin="A reusable fact\n")
         found = next((self.V / "inbox").glob("* Scoped Filed.md"))
