@@ -397,7 +397,10 @@ def commit(v: Path, message: str, force=False, check_lint=True, sync_remote=True
                     raise VaultError(f"--only requires individual files inside the vault: {name}")
                 selected.add(path.relative_to(v).as_posix())
             selected = sorted(selected | ml.generated(v))
-        tool(v, "build_index.py")
+        index = tool(v, "build_index.py")
+        if index.returncode:
+            detail = (index.stderr or index.stdout).strip()
+            raise VaultError(f"commit skipped: index rebuild failed:\n{detail}")
         if check_lint:
             lint = tool(v, "lint.py", "--quick")
             if lint.returncode and not force:

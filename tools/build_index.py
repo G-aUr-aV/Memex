@@ -7,6 +7,7 @@ indexes of domains the vault no longer uses are removed. Each line: - [[Page]] �
 Never hand-edit the outputs; fix `summary:` instead.
 Usage: memex index  (or python3 tools/build_index.py)
 """
+import argparse
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -57,15 +58,16 @@ def line(pg):
     return "".join(bits)
 
 
-def write(path: Path, content: str):
-    old = path.read_text(encoding="utf-8") if path.exists() else None
-    if old != content:
-        write_atomic(path, content)
+def differs(path: Path, content: str, check: bool):
+    old = path.read_bytes() if path.exists() else None
+    if old != content.encode("utf-8"):
+        if not check:
+            write_atomic(path, content)
         return True
     return False
 
 
-def drop_stale_indexes(changed):
+def drop_stale_indexes(changed, check):
     """Remove generated section indexes left behind by domains the vault no longer uses."""
     wiki = ROOT / "wiki"
     if not wiki.exists():
@@ -74,14 +76,18 @@ def drop_stale_indexes(changed):
         for f in d.glob("* Index.md"):
             fm, _ = frontmatter(f.read_text(encoding="utf-8", errors="ignore"))
             if str(fm.get("generated", "")).lower() == "true" and fm.get("type") == "index":
-                f.unlink()
+                if not check:
+                    f.unlink()
                 changed.append(f"removed {rel(f)}")
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="verify generated output without writing files")
+    check = parser.parse_args().check
     pages = load_pages()
     changed = []
-    drop_stale_indexes(changed)
+    drop_stale_indexes(changed, check)
     for d in DOMAINS:
         items = pages.get(d, [])
         by_folder = defaultdict(list)
@@ -101,7 +107,7 @@ def main():
             out.append("")
         if not items:
             out.append("_No pages yet._\n")
-        if write(ROOT / "wiki" / d / f"{TITLES[d]}.md", "\n".join(out).rstrip() + "\n"):
+        if differs(ROOT / "wiki" / d / f"{TITLES[d]}.md", "\n".join(out).rstrip() + "\n", check):
             changed.append(TITLES[d])
 
     everything = [pg for d in DOMAINS for pg in pages.get(d, [])]
@@ -123,10 +129,13 @@ def main():
              "- [[hot]] — current focus, active projects, open loops (rewritten at /close and /weekly)",
              "- [[log]] — append-only history of every ingest, save, lint and review",
              "- [[Home]] — dashboards · [[Memex Manual]] — how to use Memex", ""]
-    if write(ROOT / "wiki" / "index.md", "\n".join(root)):
+    if differs(ROOT / "wiki" / "index.md", "\n".join(root), check):
         changed.append("index")
+    if check:
+        print("index check: " + (", ".join(changed) if changed else "matches generated output"))
+        return int(bool(changed))
     print(f"index: {len(everything)} pages; updated: {', '.join(changed) if changed else 'no changes'}")
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
