@@ -13,6 +13,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 FRAMEWORK = Path(__file__).resolve().parents[1]
@@ -62,13 +63,17 @@ def save_config(cfg: dict):
 
 
 def write_atomic(path: Path, text: str):
-    """Replace a file in one step, so a reader or a concurrent `git add` never sees it half-written. The temporary
-    copy goes in the repo's .git folder (same disk, never staged) when there is one."""
+    """Replace a file atomically within its own directory, including in sandboxed vaults."""
     path = Path(path)
-    home = next((p / ".git" for p in path.parents if (p / ".git").is_dir()), path.parent)
-    tmp = home / f"memex-{os.getpid()}-{path.name}.tmp"
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     prefix=".memex-", suffix=".tmp", delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            out.write(text)
+            out.close()
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 # Variables git sets for hooks that pin a command to one repo; drop them before touching another repo.
