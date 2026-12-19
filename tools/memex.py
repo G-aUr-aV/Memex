@@ -21,8 +21,8 @@
                 capture that looks like an existing page or inbox item is refused unless --new)
   memex file inbox/<file> --domain D [--name "YYYY-MM-DD Title.md"]   file an inbox item into raw/<domain>/
   memex rm <vault path> [--force]             move a wiki/inbox/outputs file to .trash/ (git keeps history)
-  memex commit "<op>: <title>" [--force]      rebuild indexes, lint --quick, commit the vault (then push, if
-                                              the owner attached a private remote)
+  memex commit "<op>: <title>" [--local-only]      rebuild indexes, lint --quick, commit the vault (then push, if
+                                              the owner attached a private remote and --local-only was omitted)
   memex ctx <ingest|inbox|auto-inbox|harvest|verify|lint|today|close|weekly>   live context for a skill
   memex index [--check | --vectors] · memex lint [--quick|--report]
   memex audit --benchmark-only [--json]       offline keyword and evidence comparison
@@ -363,7 +363,8 @@ def cmd_commit(a):
     if not a.message.strip():
         fail('give a message like "ingest: <Title>"')
     try:
-        print(vaultmod.commit(ml.require_vault(), a.message, force=a.force, only=a.only))
+        print(vaultmod.commit(ml.require_vault(), a.message, force=a.force, only=a.only,
+                              sync_remote=not a.local_only))
     except VaultError as e:
         fail(str(e))
 
@@ -679,6 +680,7 @@ def main():
     s.add_argument("message")
     s.add_argument("--force", action="store_true")
     s.add_argument("--only", nargs="+", metavar="FILE", help="commit only named vault files and generated indexes")
+    s.add_argument("--local-only", action="store_true", help="skip this push only. Later sync includes this commit")
     s.set_defaults(fn=cmd_commit)
     s = sub.add_parser("ctx", help="live context for a skill")
     s.add_argument("skill")

@@ -355,6 +355,7 @@ Works the same in every agent, in any folder, and in your shell.
 | `memex harvest [--digest ID \| --done ID]` | the recorded sessions waiting for `/harvest`; `--digest` writes one into `inbox/` |
 | `memex backup [--to DIR]` | a verified git bundle of the vault (restore: `git clone <bundle>`) |
 | `memex commit "<op>: <title>" [--only FILE ...]` | rebuild indexes, lint, commit as the vault identity; optionally limit to named files and generated indexes, preserving unrelated edits; then push, if you attached a private remote |
+| `memex commit "<message>" --local-only` | Skip the automatic push for this invocation. A later normal push includes the commit. |
 | `memex pull [--merge]` · `memex push` · `memex remote` | sync by hand (sessions and commits already do it) · status of the remote |
 | `memex context` | what a session starts with; re-renders the vault if the framework changed |
 | `memex sync [--check]` | refresh managed files, or use `--check` to detect changed content and missing Git exclusions without writing |
