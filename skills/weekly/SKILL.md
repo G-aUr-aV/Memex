@@ -16,7 +16,7 @@ Do the steps in order and show progress. Every connector call here is **read-onl
 5. **Goals**: propose key-result scores (0.0-1.0) on `wiki/personal/goals/` pages for the owner to confirm.
 6. **Reflection**: read this week's `journal/daily/*.md` and write `wiki/personal/reflections/Week <YYYY-Www>.md`: wins, energy patterns, recurring themes, lessons. Quote the owner's words with links to the dated notes, update people's `last_contact` from explicit mentions, and end with 3 questions for the owner. No interpretation of feelings.
 7. **People**: list `People to reconnect` and `Birthdays this month` (Dashboard.base), and suggest up to 3 reach-outs.
-8. **Lint-lite**: run `memex lint`, fix mechanical errors, and list the rest.
+8. **Lint-lite**: run `memex lint` and `memex review`. Fix mechanical errors and report unresolved conflicts, source problems and answers due for rechecking.
 9. **hot.md**: rewrite it for next week.
 10. **Brief for the owner** (in chat; the owner writes their own review in `journal/reviews/<YYYY-Www>.md`):
     - the inbox backlog

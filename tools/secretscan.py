@@ -4,7 +4,7 @@ Kept free of vault lookups so the pre-commit hook can use it in the vault and in
 """
 import re
 
-SECRETS = [
+DETECTORS = [
     ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("private key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----")),
     ("GitHub token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
@@ -39,7 +39,7 @@ def luhn(num: str) -> bool:
 
 def hits(text: str):
     """Labels of the hard secret patterns found in text (payment cards included)."""
-    found = [label for label, rx in SECRETS if rx.search(text)]
+    found = [label for label, rx in DETECTORS if rx.search(text)]
     if any(luhn(m.group(0)) for m in CARD.finditer(text)):
         found.append("payment card number")
     return found
@@ -48,7 +48,7 @@ def hits(text: str):
 def redact(text: str):
     """(text with every hard secret and card number replaced by [REDACTED: <kind>], labels found)."""
     found = []
-    for label, rx in SECRETS:
+    for label, rx in DETECTORS:
         text, n = rx.subn(f"[REDACTED: {label}]", text)
         if n:
             found.append(label)

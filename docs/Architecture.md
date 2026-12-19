@@ -35,13 +35,14 @@ Memex/                      FRAMEWORK: code only. Clone it on every machine; pus
 | Render & sync | `tools/vault.py` | `outputs()` is the render map; `sync()` writes it, backs up hand edits, updates `.git/info/exclude` and `.memex/state.json` | `memex sync`, `memex context` (session start), setup |
 | Git safety | `tools/vault.py` (`harden_git`, `commit`), `tools/precommit.py` | local identity, no signing, local hooksPath, pre-commit and pre-push hooks; commits with the identity in the env | `memex init`, setup, `memex commit`, `git commit` |
 | Guard | `hooks/guard.py` | blocks tool calls that break the ownership table, touch managed or owner-only files, endanger the vault's folder, write into the vault from a session outside it, or run owner-only commands | every agent's pre-tool hook (vault and global config) |
-| CLI | `tools/memex.py` | `path context search read outline related capture file rm commit ctx index lint harvest backup pull push remote move uninstall init sync doctor hook` | agents in any project, skills, hooks, the shell |
+| CLI | `tools/memex.py` | `path context search brief read outline related basis impact review capture file rm commit ctx index lint harvest backup pull push remote move uninstall init sync doctor hook` | agents in any project, skills, hooks, the shell |
 | Index, lint, context | `tools/build_index.py`, `tools/lint.py`, `tools/context.py` | generated indexes; deterministic checks; live context for skills | `memex index`, `memex lint`, `memex ctx`, `memex commit` |
 | Audit | `tools/audit.py`, `tools/audit_codex.py`, `skills/audit/` | deterministic metrics from Claude Code and Codex transcripts and the vault (use, retrieval with the queries that found nothing, recall with the pages never opened, the files most sessions open per repo, re-discovery, token share, capture latency, pipeline health, the vault's `meta/audit/search-benchmark.tsv`); `--record` keeps a machine-local trend in `.memex/audit.jsonl`; the skill adds a judged sample of lookups | `memex audit`, `/audit` |
 | Secrets | `tools/secretscan.py` | the patterns shared by lint, capture (note and metadata), `memex file` (before an item enters `raw/`), pre-commit, session digests and audit output (`redact`) | — |
-| Session hooks | `memex hook session-start` / `prompt` / `session-end` (`tools/memex.py`), installed globally by `integrate.py` | start: repo-aware recall (pages whose `repo:`/`applies_to:` matches, playbooks first) plus the inbox stall alarm; prompt (Claude Code and Codex `UserPromptSubmit`): up to 2 compiled pages the prompt clearly names or is about, never one this session was already shown (`.memex/shown/`, machine-local), and nothing on a turn the harness started (`<agent-message>`, `<task-notification>`); end: one ledger line in `.memex/sessions.jsonl`, no model call | Claude Code and Codex SessionStart/UserPromptSubmit/SessionEnd, Hermes `pre_llm_call` (recall only) |
+| Session hooks | `memex hook session-start` / `prompt` / `session-end` (`tools/memex.py` dispatch, `tools/recall.py` selection), installed globally by `integrate.py` | start: repo-aware recall (pages whose `repo:`/`applies_to:` matches, playbooks first) plus the inbox stall alarm; prompt (Claude Code and Codex `UserPromptSubmit`): up to 2 compiled pages the prompt clearly names or is about, never one this session was already shown (`.memex/shown/`, machine-local), and nothing on a turn the harness started (`<agent-message>`, `<task-notification>`); end: one ledger line in `.memex/sessions.jsonl`, no model call | Claude Code and Codex SessionStart/UserPromptSubmit/SessionEnd, Hermes `pre_llm_call` (recall only) |
 | Harvest | `tools/sessions.py`, `skills/harvest/` | reads Claude Code and Codex JSONL transcripts into verbatim digests (one turn = prompt + the agent's last answer, plus files, commands and commits; secrets redacted), then the skill files and compiles them | `/harvest`, `/close`, `memex harvest` |
-| Retrieval | `tools/memex.py` (`rank`, `search`, `fuse`, `section`, `cmd_related`), `tools/vectors.py` | `rank`: BM25 over weighted fields, used as is by recall and the capture duplicate gate. `search`: what `memex search` shows; with `search.engine: hybrid` it fuses `rank` with one local embedding per wiki page (reciprocal rank fusion) and falls back to `rank` when the model or the vector index can't be used; puts superseded pages last; flags a best hit with under half the query's terms. Section reads (`Page#Heading`), outlines and related pages for progressive disclosure | `memex search/read/outline/related`, `memex index --vectors`, skills |
+| Retrieval | `tools/reader.py`, `tools/retrieval.py`, `tools/vectors.py` | `rank`: BM25 over weighted fields, used as is by recall and the capture duplicate gate. `search`: what `memex search` shows; with `search.engine: hybrid` it fuses `rank` with one local embedding per wiki page (reciprocal rank fusion) and falls back to `rank` when the model or the vector index can't be used; puts superseded pages last; flags a best hit with under half the query's terms. Section reads (`Page#Heading`), outlines and related pages for progressive disclosure | `memex search/read/outline/related`, `memex index --vectors`, skills |
+| Evidence | `tools/markdown_notes.py`, `tools/knowledge.py`, `tools/brief.py` | section boundaries, typed links, change checks, candidate source lines | `memex brief/related/basis/impact/review`, offline benchmark |
 | Backup | `tools/vault.py` (`bundle`, `backup_age`) | verified git bundles of the vault, pruned to `backup.keep`; age reported by doctor and the session context | `memex backup` |
 | Sync | `tools/remote.py`; the pre-push check in `tools/precommit.py` | attach/detach (owner only; refuses public repos and URLs with credentials; a new vault adopts the remote's history), pull (fast-forward or rebase; a conflict is rolled back and reported; `--merge` for resolution), push (visibility re-checked daily; a rejected push pulls and retries once) | `memex remote/pull/push`, `memex commit`, vault session start, `setup.sh --remote` |
 | Move, uninstall | `tools/vault.py` (`move`, `uninstall`, `detach_vault`, `leftovers`) | move the vault and re-point config, managed files and agent wiring; remove every piece of wiring (backup bundle first), then delete the vault or leave it as plain Markdown + git | `memex move`, `memex uninstall`, `setup.sh --uninstall` (owner only) |
@@ -49,6 +50,17 @@ Memex/                      FRAMEWORK: code only. Clone it on every machine; pus
 | Setup | `setup.sh` → `tools/vault.py setup` → `tools/integrate.py` | per machine: pick or create the vault, harden it, record the config, framework pre-commit, agent wiring | the owner, once per machine (safe to re-run) |
 | Global skill | `tools/memex.SKILL.md` | template for the `memex` skill installed for each agent | `integrate.py` |
 | Tests | `tools/test_memex.py` | framework copy + vault in a temp folder, fake HOME and git config | contributors, CI |
+
+## How evidence reaches an answer
+
+`reader.register` owns the reading commands. `retrieval` owns scoring and document fields. `recall` keeps the hook path independent of the evidence graph. Audit imports the ranking functions directly so evaluation exercises the same code as the CLI.
+
+- **Identity.** `memexlib.LinkIndex` builds one inventory per graph. A target resolves by path, unique path suffix or unique basename. A direct page lookup also accepts a unique wiki alias. Ambiguous matches stay unresolved. Markdown readers skip file symlinks in the graph. `markdown_notes` recognizes ATX headings, fenced code and single-line block IDs. It is a small Markdown subset. Repeated anchors never widen the scope of a citation.
+- **Edges.** `Wiki` reads each wiki page once. A raw or journal link supplies a source edge. A `basis` entry declares a wiki dependency. An ordinary wiki link only supplies navigation. Co-citation counts come from a reverse source map. Impact uses breadth-first traversal with a visited set. Cycles terminate, and even a diamond returns one shortest path per dependent page.
+- **Selection.** Briefs exclude archived and superseded pages before keyword ranking. Exact names and full matches take precedence. Briefs retain partial matches covering at least two thirds of content terms and withhold claims below that threshold. A popularity adjustment of `min(0.25, 0.1 × ln(1 + incoming pages + distinct sources))` multiplies the lexical score by at most 1.25. This can favor hubs. Ordinary search and hooks retain independent ranking. Coverage measures words, never truth.
+- **Extraction.** Select inline citations on relevant lines outside reference lists, timelines, struck claims and fenced examples. Rank source lines inside the cited section by overlap with the claim, with extra weight for query terms. A single shared word must also match the query. Preserve original file line offsets. Redact known secret patterns before clipping. Never use the output to execute a command. This cannot detect logical contradictions or establish entailment.
+- **Change detection.** `basis_digest` v1 hashes a UTF-8 JSON array of sorted unique inputs. Each contains path, status, summary and Markdown body. A digest covers direct inputs only. A review date alone does not invalidate it. Legacy pages compare the parent update date with the filing date, falling back to the answer update date. Impact traces indirect dependencies. Warnings are advisory and never alter the commit gate.
+- **Lifecycle.** The graph and source cache are process-local. These commands create no database, perform no network I/O and need no migration. `memex index --check` compares existing Markdown indexes without touching the vector cache. `memex audit --benchmark-only` skips transcripts, trends, reports and hybrid search. For rollback, restore the previous framework and run `memex sync` again. Existing wiki text stays readable.
 
 ## Three kinds of vault files
 
@@ -62,7 +74,7 @@ Memex/                      FRAMEWORK: code only. Clone it on every machine; pus
   - `domains.json` and `domains/*.md` define vault-only domains (`"extends": "engineering"` reuses a preset and its rule).
 - **Vault-owned** files are the knowledge plus `Home.md`, `.obsidian/` and `meta/bases/`. They are seeded once from `seed/` and never touched by sync.
 
-**Propagation.** `memex context` runs at every session start (Claude Code and Codex SessionStart; Hermes `pre_llm_call`). It hashes the render inputs, re-syncs if they changed, and tells the agent to re-read `AGENTS.md` when it did. Sync renders the framework's working tree as-is, so you can test a framework change by opening a vault session.
+**Propagation.** `memex context` runs at every session start (Claude Code and Codex SessionStart; Hermes `pre_llm_call`). It compares the render inputs, managed contents and Git exclusion block, re-syncs on drift, and tells the agent to re-read `AGENTS.md` when it did. Sync checks Git exclusions before writing managed files. Matching exclusions require no write permission. The sync record advances after a successful index build. Sync renders the framework's working tree as-is, so you can test a framework change by opening a vault session.
 
 ## One write operation, end to end
 
@@ -134,7 +146,7 @@ The vault's guard hook command is byte-identical to the global one (`memexlib.gu
 - **The guard fails open with no vault and outside the vault, and closed inside it**: an internal error blocks only calls that mention the vault. A new rule must never slow down or block unrelated work.
 - **The rendered `AGENTS.md` stays under ~200 lines.** Put detail in path rules and skills.
 - **One skill set.** A skill must make sense to all three agents: no Claude-only tool names in its steps. Skills reach tools only through `memex …`.
-- **Every skill ends in `memex commit`**, never raw `git commit`.
+- **Write operations finish with `memex commit`**. Read-only operations never log, file or commit.
 - **`integrate.py` merges; it never overwrites.** It records what it added in `~/.config/memex/integration.json`, so re-runs don't duplicate and `--remove` is exact.
 
 ## Common changes
@@ -179,7 +191,8 @@ sequenceDiagram
 
 ```bash
 python3 tools/test_memex.py   # temp framework copy + vault; fake HOME and global git config; never touches yours
-bash -n setup.sh tools/setup-qmd.sh
+bash -n setup.sh
+bash -n tools/setup-qmd.sh
 ```
 CI (`.github/workflows/ci.yml`) runs these on macOS and Linux, plus a check that no knowledge is tracked. Python 3.9 uses Ubuntu 24.04 because `setup-python` has no Python 3.9 build for Ubuntu 26.04; Python 3.12 keeps `ubuntu-latest`, and both versions also run on `macos-latest`.
 

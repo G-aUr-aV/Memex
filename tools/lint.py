@@ -15,8 +15,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from memexlib import (TYPE_FOLDERS, REQUIRED, FACTUAL_TYPES, LINK, build_resolver, domain_names,  # noqa: E402
-                      frontmatter, generated, headings, iter_files, norm_heading, norm_text, rel, require_vault, special)
-from secretscan import CARD, SECRETS, SOFT_SECRETS, luhn  # noqa: E402
+                      frontmatter, generated, iter_files, norm_heading, norm_text, rel, require_vault, special)
+from markdown_notes import headings, prose, INLINE
+from secretscan import CARD, DETECTORS, SOFT_SECRETS, luhn  # noqa: E402
 
 ROOT = require_vault()
 DOMAINS = domain_names(ROOT)
@@ -61,7 +62,7 @@ def main():
     for p in list(md_files) + list(iter_files(exts=(".txt", ".canvas", ".base"))):
         t = texts.get(p) or p.read_text(encoding="utf-8", errors="ignore")
         r = rel(p)
-        for label, rx in SECRETS:
+        for label, rx in DETECTORS:
             if rx.search(t):
                 errors.append(f"{r}: possible {label} — remove it and store a pointer instead")
         for m in CARD.finditer(t):
@@ -73,11 +74,12 @@ def main():
                 if rx.search(CODE.sub("", t)):
                     warnings.append(f"{r}: possible {label} — check and redact if real")
 
+    anchors = {}
     inbound = defaultdict(set)
     cited_from_wiki = defaultdict(set)
     for p in md_files:
         r = rel(p)
-        body = CODE.sub("", bodies[p])
+        body = "\n".join(INLINE.sub("", line) for _, line in prose(bodies[p].splitlines()))
         in_wiki = r.startswith("wiki/")
         check_links = in_wiki and r not in GENERATED
         doc_links = r in ("Home.md", "Memex Manual.md") or r.startswith("outputs/")
@@ -102,7 +104,9 @@ def main():
                 cited_from_wiki[dest].add(p)
             if check_links and anchor.startswith("#") and not anchor.startswith("#^") and dest.suffix == ".md" and not quick:
                 h = norm_heading(anchor[1:])
-                if dest in texts and h not in headings(texts[dest]):
+                if dest in bodies and dest not in anchors:
+                    anchors[dest] = {norm_heading(x.title) for x in headings(bodies[dest].splitlines())}
+                if dest in anchors and h not in anchors[dest]:
                     warnings.append(f"{r}: heading '{anchor[1:]}' not found in [[{target}]]")
 
     # --- wiki page checks ---

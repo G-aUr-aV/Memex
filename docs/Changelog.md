@@ -5,7 +5,24 @@ type: doc
 
 Notable changes to the Memex framework. The format follows [Keep a Changelog](https://keepachangelog.com/). Dates are ISO.
 
-## Unreleased: 0.3.0, framework and vault split
+## Unreleased
+
+### 0.4.0 — traceable answers
+
+- Filing rejects sensitive source and destination names before displaying them. Content warnings report only detector labels.
+
+- Added `memex commit --local-only` to defer the push for one commit while retaining all normal checks. A later sync includes that history.
+
+- Fixed sync on sandboxes with read-only Git metadata. Unchanged exclusions are left alone. Required exclusion changes happen before rendering, and failed index builds prevent a new sync record. `memex sync --check` compares managed content and exclusion rules.
+
+- Added offline `memex brief` and `memex read --line N` to inspect wiki claims against their cited source passages. Briefs include warnings and skip archived and superseded pages.
+- Added `memex basis`, `memex impact` and `memex review`. Saved answers can detect same-day changes with an optional `basis_digest`. Existing pages work without migration.
+- Added `memex audit --benchmark-only` for local keyword and brief evaluation without transcript access, reports or embedding requests. Full audit counts brief usage separately.
+- Rebuilt related-page lookup around one link inventory. Search recognizes Unicode words. Section reads, outlines and heading checks share a fence-aware Markdown parser. Duplicate names and anchors require disambiguation.
+- Rewrote the agent guide and separated answering from explicit saving. Ingest, lint and weekly review now follow affected pages. Unattended ingestion uses `memex index --check` for a read-only comparison.
+- Split CLI readers, ranking, recall, Markdown parsing, dependencies and excerpt selection into separate modules. No new package, server, vault rewrite or permission change is required.
+
+## Earlier development — 0.3.0, framework and vault split
 ### Added: hybrid search, off by default
 - **`memex search --engine hybrid`** (or `"search": {"engine": "hybrid"}` in `.memex/vault.json`) fuses the keyword ranking with a ranking by meaning, using reciprocal rank fusion. One embedding per wiki page comes from a local Ollama model (`embeddinggemma` by default) and is kept in the machine-local `.memex/vectors.json`; `memex index --vectors` builds it and a search re-embeds the few pages that changed. The URL must be `localhost`, proxies are ignored and redirects refused. When the model or the index can't be used, search says so on stderr and returns the keyword results. Recall and the capture duplicate gate still use keywords only.
 - **`memex audit` compares the engines** on `meta/audit/search-benchmark.tsv`: top-1 and top-3 hits, by kind when the file has a third column, no-answer queries (`-` as the page) answered without a warning, and median and p95 time. The default stays `keyword` until a vault's own numbers favour hybrid.

@@ -17,7 +17,7 @@ import tempfile
 from pathlib import Path
 
 FRAMEWORK = Path(__file__).resolve().parents[1]
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 MARKER = Path(".memex") / "vault.json"
 DEFAULT_IDENTITY = {"name": "Memex Agent", "email": "memex-agent@localhost"}
 SKIP_DIRS = {".git", ".obsidian", ".trash", ".claude", ".codex", ".agents", ".memex", "node_modules"}
@@ -167,13 +167,17 @@ def vault() -> Path:
     return v
 
 
+def fail(msg, code=1):
+    print(f"memex: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
 def require_vault() -> Path:
     """vault(), or exit with the reason (for command-line tools)."""
     try:
         return vault()
     except VaultError as e:
-        print(f"memex: {e}", file=sys.stderr)
-        sys.exit(2)
+        fail(str(e), 2)
 
 
 def settings(v: Path = None) -> dict:
@@ -288,6 +292,10 @@ def iter_files(base: Path = None, exts=None):
             yield Path(dirpath) / f
 
 
+def as_list(x):
+    return [str(i) for i in x] if isinstance(x, list) else ([str(x)] if x else [])
+
+
 def parse_scalar(v: str):
     v = v.strip()
     if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
@@ -347,44 +355,36 @@ def frontmatter(text: str):
     return data, text[m.end():]
 
 
+class LinkIndex:
+    """Resolve wiki links against one file inventory. Never guess between duplicate notes."""
+
+    def __init__(self, root, paths):
+        self.by_name, self.by_path = {}, {}
+        for p in sorted(paths):
+            key = rel(p, root).casefold()
+            for path in (key, key[:-3]) if key.endswith(".md") else (key,):
+                self.by_path.setdefault(path, []).append(p)
+                self.by_name.setdefault(path.rsplit("/", 1)[-1], []).append(p)
+
+    def matches(self, target):
+        key = target.strip().replace("\\", "/").lstrip("/").casefold()
+        if not key:
+            return []
+        if "/" not in key:
+            return self.by_name.get(key, [])
+        if key in self.by_path:
+            return self.by_path[key]
+        return [p for k, paths in self.by_path.items() if k.endswith("/" + key) for p in paths]
+
+    def resolve(self, target):
+        matches = self.matches(target)
+        return matches[0] if len(matches) == 1 else None
+
+
 def build_resolver():
-    """Obsidian-style link resolution: by vault path (with/without extension) or by basename."""
-    by_path, by_name = {}, {}
-    for p in iter_files():
-        r = rel(p)
-        low = r.lower()
-        by_path[low] = p
-        if low.endswith(".md"):
-            by_path[low[:-3]] = p
-        name = p.name.lower()
-        by_name.setdefault(name, []).append(p)
-        if name.endswith(".md"):
-            by_name.setdefault(name[:-3], []).append(p)
-
-    def resolve(target: str):
-        t = target.strip().replace("\\", "/")
-        if not t:
-            return None
-        low = t.lower().lstrip("/")
-        if low in by_path:
-            return by_path[low]
-        if "/" in low:
-            # partial path match (suffix)
-            cands = [p for k, p in by_path.items() if k.endswith("/" + low) or k.endswith("/" + low + ".md")]
-            return cands[0] if cands else None
-        c = by_name.get(low)
-        return c[0] if c else None
-
-    return resolve, by_name
-
-
-def headings(text: str):
-    out = set()
-    for line in text.split("\n"):
-        m = re.match(r"^#{1,6}\s+(.*?)\s*#*\s*$", line)
-        if m:
-            out.add(norm_heading(m.group(1)))
-    return out
+    root = vault()
+    index = LinkIndex(root, (p for p in iter_files(root) if not p.is_symlink()))
+    return index.resolve, index.by_name
 
 
 def norm_heading(h: str) -> str:
@@ -397,3 +397,18 @@ def norm_text(s: str) -> str:
     s = s.replace("—", "-").replace("–", "-")
     s = re.sub(r"[*_`]", "", s)
     return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def half_filed(v: Path):
+    """New raw/ files that aren't committed yet: `memex file` ran but the run that filed them never finished. Code
+    snapshots are left out: they belong to a /verify run that commits them itself."""
+    r = git(v, "status", "--porcelain", "-z", "--untracked-files=all", "--", "raw")
+    if r.returncode:
+        return []
+    out = []
+    for e in r.stdout.split("\0"):
+        if e.startswith("?? ") and e[3:].endswith(".md"):
+            fm, _ = frontmatter((v / e[3:]).read_text(encoding="utf-8", errors="ignore"))
+            if str(fm.get("source_type") or "") != "code-snapshot":
+                out.append(e[3:])
+    return out
