@@ -218,7 +218,8 @@ def prune_empty(v: Path, start: Path):
         p = p.parent
 
 
-def write_exclude(v: Path, outs: dict):
+def exclude_update(v: Path, outs: dict):
+    """Plan the managed Git exclusions without requiring write access for an unchanged block."""
     git_dir = v / ".git"
     if not git_dir.is_dir():
         return
@@ -232,10 +233,14 @@ def write_exclude(v: Path, outs: dict):
               "/.memex/shown/", "/.memex/backup.json", "/.memex/remote.json", "/.memex/vectors.json"]
     ex = git_dir / "info" / "exclude"
     text = ex.read_text(encoding="utf-8") if ex.exists() else ""
-    text = re.sub(re.escape(EXCLUDE_BEGIN) + r".*?" + re.escape(EXCLUDE_END) + r"\n?", "", text, flags=re.S).rstrip("\n")
     block = "\n".join([EXCLUDE_BEGIN, *lines, EXCLUDE_END])
-    ex.parent.mkdir(parents=True, exist_ok=True)
-    ex.write_text((text + "\n\n" if text else "") + block + "\n", encoding="utf-8")
+    pattern = re.compile("^" + re.escape(EXCLUDE_BEGIN) + r".*?" + re.escape(EXCLUDE_END) + "$", re.M | re.S)
+    if pattern.findall(text) == [block]:
+        return None
+    if ex.is_symlink():
+        raise VaultError(f"cannot replace symlinked Git exclusions: {ex}")
+    owner = pattern.sub("", text).rstrip("\n")
+    return ex, (owner + "\n\n" if owner else "") + block + "\n"
 
 
 def ensure_dirs(v: Path):
@@ -255,15 +260,23 @@ def tool(v: Path, name: str, *args):
                           env={**os.environ, "MEMEX_VAULT": str(v)}, capture_output=True, text=True)
 
 
+def rebuild_indexes(v: Path):
+    result = tool(v, "build_index.py")
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()
+        raise VaultError(f"index rebuild failed:\n{detail}")
+
+
 def is_fresh(v: Path, outs: dict, state: dict) -> bool:
     return state.get("input_hash") == input_hash(outs) and state.get("framework") == str(FW) and \
-        all(current(v / r) is not None for r in outs)
+        all(current(v / r) == item for r, item in outs.items())
 
 
 def stale(v: Path) -> bool:
-    """True if the framework (or the vault's config) changed since the last sync."""
+    """Check render inputs, managed contents and the local Git exclusion block."""
     v = Path(v).resolve()
-    return not is_fresh(v, outputs(v), load_state(v))
+    outs = outputs(v)
+    return not is_fresh(v, outs, load_state(v)) or exclude_update(v, outs) is not None
 
 
 def sync(v: Path, only_if_stale=False) -> dict:
@@ -274,9 +287,19 @@ def sync(v: Path, only_if_stale=False) -> dict:
     h = input_hash(outs)
     state = load_state(v)
     old = state.get("files", {})
-    result = {"stale": not is_fresh(v, outs, state), "changed": [], "removed": [], "backed_up": []}
+    update = exclude_update(v, outs)
+    result = {"stale": update is not None or not is_fresh(v, outs, state),
+              "changed": [], "removed": [], "backed_up": []}
     if only_if_stale and not result["stale"]:
         return result
+    # Establish ignore rules before materializing any managed files.
+    if update is not None:
+        exclude, content = update
+        try:
+            exclude.parent.mkdir(parents=True, exist_ok=True)
+            ml.write_atomic(exclude, content)
+        except OSError as exc:
+            raise VaultError(f"cannot update Git exclusions before sync: {exc}") from exc
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     files = {}
     for rel_, item in sorted(outs.items()):
@@ -311,13 +334,12 @@ def sync(v: Path, only_if_stale=False) -> dict:
             dest.unlink()
         result["removed"].append(rel_)
         prune_empty(v, dest.parent)
-    write_exclude(v, outs)
     ensure_dirs(v)
+    rebuild_indexes(v)
     state = {"version": VERSION, "framework": str(FW), "framework_sha": ml.framework_sha(), "input_hash": h,
              "synced_at": datetime.datetime.now().isoformat(timespec="seconds"), "dirs": MANAGED_DIRS, "files": files}
     state_path(v).parent.mkdir(parents=True, exist_ok=True)
     ml.write_atomic(state_path(v), json.dumps(state, indent=2) + "\n")
-    tool(v, "build_index.py")
     return result
 
 
@@ -397,10 +419,10 @@ def commit(v: Path, message: str, force=False, check_lint=True, sync_remote=True
                     raise VaultError(f"--only requires individual files inside the vault: {name}")
                 selected.add(path.relative_to(v).as_posix())
             selected = sorted(selected | ml.generated(v))
-        index = tool(v, "build_index.py")
-        if index.returncode:
-            detail = (index.stderr or index.stdout).strip()
-            raise VaultError(f"commit skipped: index rebuild failed:\n{detail}")
+        try:
+            rebuild_indexes(v)
+        except VaultError as exc:
+            raise VaultError(f"commit skipped: {exc}") from exc
         if check_lint:
             lint = tool(v, "lint.py", "--quick")
             if lint.returncode and not force:
@@ -446,8 +468,8 @@ def commit(v: Path, message: str, force=False, check_lint=True, sync_remote=True
 
 def after_pull(v: Path):
     """New commits arrived: refresh what's derived from them (indexes; managed files if vault config changed)."""
-    sync(v, only_if_stale=True)
-    tool(v, "build_index.py")
+    if not sync(v, only_if_stale=True)["stale"]:
+        rebuild_indexes(v)
 
 
 # ---------- backup ----------

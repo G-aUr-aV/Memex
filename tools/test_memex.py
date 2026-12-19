@@ -456,10 +456,74 @@ class TestSync(Sandbox):
         self.assertEqual(r.stdout.strip(), "up to date")
         self.assertEqual(self.memex("sync", "--check").returncode, 0)
 
+    def test_sync_leaves_unchanged_git_metadata_alone(self):
+        exclude = self.V / ".git/info/exclude"
+        os.utime(exclude, (1000000000, 1000000000))
+        before = exclude.stat().st_mtime_ns
+        result = self.memex("sync")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(exclude.stat().st_mtime_ns, before)
+        self.assertEqual(self.memex("sync", "--check").returncode, 0)
+
+    def test_missing_exclusions_repaired_and_other_lines_preserved(self):
+        exclude = self.V / ".git/info/exclude"
+        original = exclude.read_text()
+        try:
+            exclude.write_text("owner-rule\n")
+            self.assertNotEqual(self.memex("sync", "--check").returncode, 0)
+            self.assertEqual(exclude.read_text(), "owner-rule\n")
+            self.assertEqual(self.memex("sync").returncode, 0)
+            self.assertTrue(exclude.read_text().startswith("owner-rule\n"))
+            self.assertEqual(self.git("check-ignore", "-q", "AGENTS.md").returncode, 0)
+        finally:
+            exclude.write_text(original)
+
+    def test_exclusion_failure_precedes_managed_edits(self):
+        exclude = self.V / ".git/info/exclude"
+        original = exclude.read_text()
+        target = self.tmp / "unrelated"
+        target.write_text("preserve me")
+        source = self.fw / "skills/ask/SKILL.md"
+        rendered = self.V / ".claude/skills/ask/SKILL.md"
+        before, old = text(rendered), text(source)
+        try:
+            exclude.unlink()
+            exclude.symlink_to(target)
+            source.write_text(old + "\nnew rule\n")
+            r = self.memex("sync")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("symlinked Git exclusions", r.stderr)
+            self.assertTrue(exclude.is_symlink())
+            self.assertEqual(text(target), "preserve me")
+            self.assertEqual(text(rendered), before)
+        finally:
+            exclude.unlink()
+            exclude.write_text(original)
+            source.write_text(old)
+
+    def test_failed_index_refresh_cannot_record_successful_sync(self):
+        builder = self.fw / "tools/build_index.py"
+        source = self.fw / "skills/ask/SKILL.md"
+        state = self.V / ".memex/state.json"
+        old_builder, old_source, old_state = text(builder), text(source), text(state)
+        try:
+            builder.write_text("raise SystemExit('fixture failure')\n")
+            source.write_text(old_source + "\nChanged framework rule.\n")
+            r = self.memex("sync")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("index rebuild failed", r.stderr)
+            self.assertEqual(text(state), old_state)
+            self.assertNotEqual(self.memex("sync", "--check").returncode, 0)
+        finally:
+            builder.write_text(old_builder)
+            source.write_text(old_source)
+            self.memex("sync")
+
     def test_hand_edit_is_backed_up_and_replaced(self):
         skill = self.V / ".claude/skills/ask/SKILL.md"
         original = skill.read_text()
         skill.write_text(original + "\nhand edit\n")
+        self.assertNotEqual(self.memex("sync", "--check").returncode, 0)
         r = self.memex("sync")
         self.assertIn("backed up", r.stdout)
         self.assertEqual(skill.read_text(), original)

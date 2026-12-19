@@ -9,6 +9,8 @@ Notable changes to the Memex framework. The format follows [Keep a Changelog](ht
 
 ### 0.4.0 — traceable answers
 
+- Fixed sync on sandboxes with read-only Git metadata. Unchanged exclusions are left alone. Required exclusion changes happen before rendering, and failed index builds prevent a new sync record. `memex sync --check` compares managed content and exclusion rules.
+
 - Added offline `memex brief` and `memex read --line N` to inspect wiki claims against their cited source passages. Briefs include warnings and skip archived and superseded pages.
 - Added `memex basis`, `memex impact` and `memex review`. Saved answers can detect same-day changes with an optional `basis_digest`. Existing pages work without migration.
 - Added `memex audit --benchmark-only` for local keyword and brief evaluation without transcript access, reports or embedding requests. Full audit counts brief usage separately.

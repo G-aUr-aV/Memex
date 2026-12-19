@@ -115,7 +115,7 @@ def safety_notes(v: Path):
 HOT_STALE_DAYS = 7
 
 
-def session_context(rebuild=True) -> str:
+def session_context() -> str:
     v = ml.require_vault()
     import remote
     import vault as vaultmod
@@ -133,11 +133,10 @@ def session_context(rebuild=True) -> str:
             if "AGENTS.md" in res["changed"]:
                 msg += " AGENTS.md changed: re-read it before writing anything."
             head.append(msg)
+        else:
+            vaultmod.rebuild_indexes(v)
     except VaultError as e:
-        head.append(f"WARNING: couldn't render the framework files: {e}")
-    if rebuild:
-        subprocess.run([sys.executable, str(TOOLS / "build_index.py")], cwd=v, capture_output=True,
-                       env={**os.environ, "MEMEX_VAULT": str(v)})
+        head.append(f"WARNING: could not refresh the vault: {e}")
     name = ml.settings(v).get("name") or v.name
     out = [f"# Memex context: {NOW:%Y-%m-%d %a %H:%M}", f"Vault `{name}` at {v} · framework {VERSION} at {FRAMEWORK}"]
     out += head + safety_notes(v) + ["", "## wiki/hot.md"]

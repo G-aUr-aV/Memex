@@ -357,7 +357,7 @@ Works the same in every agent, in any folder, and in your shell.
 | `memex commit "<op>: <title>" [--only FILE ...]` | rebuild indexes, lint, commit as the vault identity; optionally limit to named files and generated indexes, preserving unrelated edits; then push, if you attached a private remote |
 | `memex pull [--merge]` · `memex push` · `memex remote` | sync by hand (sessions and commits already do it) · status of the remote |
 | `memex context` | what a session starts with; re-renders the vault if the framework changed |
-| `memex sync [--check]` | re-render the framework's files into the vault |
+| `memex sync [--check]` | refresh managed files, or use `--check` to detect changed content and missing Git exclusions without writing |
 | `memex doctor [--fix]` | check identity, hooks, remotes, history and managed files; `--fix` repairs them |
 | `memex index [--vectors]` · `memex index --check` · `memex lint [--report]` · `memex ctx <skill>` | build or compare indexes, check health, get live context for skills |
 | `memex init <path>` · `memex path` | create a vault (setup does this) · print the vault path |

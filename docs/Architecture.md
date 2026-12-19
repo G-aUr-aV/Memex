@@ -74,7 +74,7 @@ Memex/                      FRAMEWORK: code only. Clone it on every machine; pus
   - `domains.json` and `domains/*.md` define vault-only domains (`"extends": "engineering"` reuses a preset and its rule).
 - **Vault-owned** files are the knowledge plus `Home.md`, `.obsidian/` and `meta/bases/`. They are seeded once from `seed/` and never touched by sync.
 
-**Propagation.** `memex context` runs at every session start (Claude Code and Codex SessionStart; Hermes `pre_llm_call`). It hashes the render inputs, re-syncs if they changed, and tells the agent to re-read `AGENTS.md` when it did. Sync renders the framework's working tree as-is, so you can test a framework change by opening a vault session.
+**Propagation.** `memex context` runs at every session start (Claude Code and Codex SessionStart; Hermes `pre_llm_call`). It compares the render inputs, managed contents and Git exclusion block, re-syncs on drift, and tells the agent to re-read `AGENTS.md` when it did. Sync checks Git exclusions before writing managed files. Matching exclusions require no write permission. The sync record advances after a successful index build. Sync renders the framework's working tree as-is, so you can test a framework change by opening a vault session.
 
 ## One write operation, end to end
 
