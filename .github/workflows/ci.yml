@@ -21,6 +21,9 @@ jobs:
         include:
           - os: ubuntu-24.04
             python: "3.9"
+          # Exercise the standard-library reader for compressed Codex transcripts.
+          - os: ubuntu-latest
+            python: "3.14"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:

@@ -29,21 +29,22 @@ import os
 import re
 import statistics
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import memexlib as ml  # noqa: E402
 import retrieval
+import memory_audit
+from evaluation import bench, compare, review_lines
+from sessions import capture_title, memex_ops, owner_text, receipts, zstd
 import recall  # noqa: E402
 import audit_codex  # noqa: E402
 from secretscan import redact  # noqa: E402
 
-MEMEX_CMD = re.compile(r"(?:^|[\s/;&|(`'\"])(?:memex|memex\.py['\"]?)\s+([a-z][\w-]*)")
 CHARS_PER_TOKEN_TOOL, CHARS_PER_TOKEN_PROSE = 2.4, 3.2  # calibrated on tool results; prose estimated
 KEYS = ("sessions", "lookup_pct", "capture_pct", "captures", "reads", "captures_per_read", "zero_hit_pct",
         "partial_only_pct", "recall_opened_pct", "recaptured", "gate_refusals", "memex_token_pct",
-        "capture_seconds_median", "bench_hit1", "bench_hit3")
+        "capture_seconds_median", "bench_hit1", "bench_hit3", "bench_case_set")
 
 
 def ts(s):
@@ -77,7 +78,7 @@ def transcript_roots():
 def parse(fn: Path, agent="claude") -> dict:
     """One transcript: who, where, when, token usage per API call, tool calls with results, Memex hook output."""
     if agent == "codex":
-        return audit_codex.parse(fn, ts, MEMEX_CMD)
+        return audit_codex.parse(fn, ts)
     s = {"agent": "claude", "file": str(fn), "subagent": "/subagents/" in str(fn), "sid": None,
          "cwd": None, "first": None, "last": None, "usage": {}, "tools": [], "recall": "",
          "recalls": [], "stall": False, "block_chars": 0, "recognized": False, "warnings": []}
@@ -124,16 +125,20 @@ def parse(fn: Path, agent="claude") -> dict:
                 if isinstance(c, dict) and c.get("type") == "tool_use":
                     uses[c["id"]] = {"id": c["id"], "name": c.get("name"), "input": c.get("input") or {}, "ts": when}
         elif t == "user":
-            for c in (d.get("message") or {}).get("content") or []:
+            content = (d.get("message") or {}).get("content") or []
+            owner = owner_text(text_of([c for c in content if isinstance(c, dict) and c.get("type") == "text"]
+                                       if isinstance(content, list) else content))
+            if not d.get("isMeta"):
+                memory_audit.owner_prompt(s, owner, when)
+            for c in content:
                 if isinstance(c, dict) and c.get("type") == "tool_result":
-                    results[c.get("tool_use_id")] = {"rts": when, "text": text_of(c.get("content"))}
+                    results[c.get("tool_use_id")] = {"rts": when, "failed": c.get("is_error"), "text": text_of(c.get("content"))}
     for tid, u in uses.items():
         u.update(results.get(tid) or {"rts": None, "text": ""})
         u["pending"] = tid not in results
         cmd = u["input"].get("command", "") if u["name"] == "Bash" else ""
-        m = MEMEX_CMD.search(cmd) if cmd else None
-        u["memex"] = m.group(1) if m else None
-        u["memex_ops"] = [m.group(1) for m in MEMEX_CMD.finditer(cmd)]
+        u["memex_ops"] = memex_ops(cmd)
+        u["memex"] = u["memex_ops"][0] if u["memex_ops"] else None
         u["cmd"] = cmd
         s["tools"].append(u)
     s["tools"].sort(key=lambda x: x["ts"] or 0)
@@ -147,18 +152,24 @@ def inside(path, root) -> bool:
 
 def load(v: Path, since: float, until: float, coverage=None):
     coverage = coverage if coverage is not None else {}
-    coverage.update({"roots": [], "unreadable": 0, "unsupported": 0, "parse_warnings": 0})
+    coverage.update({"roots": [], "unreadable": 0, "unsupported": 0, "parse_warnings": 0, "compressed": 0, "compressed_unavailable": 0})
     out = []
     seen_files = set()
     for agent, root in transcript_roots():
         coverage["roots"].append({"agent": agent, "path": str(root), "exists": root.is_dir()})
-        for fn in root.rglob("*.jsonl") if root.is_dir() else []:
+        for fn in root.rglob("*.jsonl*") if root.is_dir() else []:
+            packed = fn.name.endswith(".jsonl.zst")
+            if fn.is_symlink() or not (packed or fn.suffix == ".jsonl") or (packed and fn.with_suffix("").is_file()):
+                continue
             key = (agent, str(fn.resolve()))
             if key in seen_files:
                 continue
             seen_files.add(key)
             try:
                 if fn.stat().st_mtime < since:
+                    continue
+                if packed and zstd is None:
+                    coverage["compressed_unavailable"] += 1
                     continue
                 s = parse(fn, agent)
             except OSError:
@@ -173,6 +184,7 @@ def load(v: Path, since: float, until: float, coverage=None):
                 continue
             if s["first"] is None or not (since <= s["first"] < until) or not isinstance(s["cwd"], str):
                 continue
+            coverage["compressed"] += packed
             if inside(s["cwd"], v):
                 s["kind"] = "vault"
             elif inside(s["cwd"], ml.FRAMEWORK):
@@ -198,16 +210,8 @@ def session_key(s):
     return s.get("agent", "claude"), s["sid"] or s["file"]
 
 
-def title_of(cmd: str) -> str:
-    m = re.search(r"--title\s+([\"'])(.*?)\1", cmd)
-    return m.group(2) if m else ""
-
-
 def pct(a, b):
     return round(100.0 * a / b, 1) if b else None
-
-
-READ_HEADER = re.compile(r"<!-- ([^\n#]+?\.md)(?:#[^\n]*)? -->")  # the first line `memex read` prints on success
 
 
 def clean(s: str) -> str:
@@ -226,7 +230,7 @@ def measure(sessions, v: Path) -> dict:
     captured = {sid for sid, ss in main.items() if any("capture" in operations(t) for s in ss for t in s["tools"])}
     caps = [(s, t) for s, t in calls if "capture" in operations(t)]
     refused = [x for x in caps if "capture refused: Memex may already have this" in x[1]["text"]]
-    written = [x for x in caps if not x[1].get("pending") and re.search(r"(?m)^inbox/[^\n]+\.md\s*$", x[1]["text"])]
+    written = [x for x in caps if receipts(x[1])]
     searches = [(s, t) for s, t in calls if "search" in operations(t)]
     reads = [(s, t) for s, t in calls if "read" in operations(t)]
     queries = sum(operations(t).count("search") for _, t in searches)
@@ -245,19 +249,9 @@ def measure(sessions, v: Path) -> dict:
     recalled = [ss for ss in main.values() if any(s["recall"] for s in ss)]
     opened, shown, used = 0, {}, {}
     for ss in recalled:
-        first = {}  # page -> when this session was first shown it
-        for s in ss:
-            for when, text in s.get("recalls") or [(None, s["recall"])]:
-                for p in re.findall(r"\[\[([^\]]+)\]\]", text):
-                    first[p] = min(first.get(p, when or 0), when or 0)
-        read = set()
-        for s in ss:
-            for t in s["tools"]:
-                if "read" in operations(t) and not t.get("pending"):
-                    read |= {p for p in (Path(x).stem for x in READ_HEADER.findall(t["text"]))
-                             if p in first and (t["ts"] or 0) >= first[p]}
+        _, offered, read = memory_audit.recall_outcomes(ss, (t for s in ss for t in s["tools"]))
         opened += bool(read)
-        for p in first:
+        for p in offered:
             shown[p] = shown.get(p, 0) + 1
             used[p] = used.get(p, 0) + (p in read)
     # re-discovery: a capture whose title says what an earlier capture (from another session) already said
@@ -266,7 +260,7 @@ def measure(sessions, v: Path) -> dict:
     for s, t in sorted(written, key=lambda x: x[1]["ts"] or 0):
         if re.search(r"--action\s+(update|supersede|delete)", t["cmd"]):
             continue
-        title = title_of(t["cmd"])
+        title = capture_title(t["cmd"])
         words = retrieval.content_words(title)
         hit = next((e for e in earlier if e[1] != session_key(s) and words and len(words & e[0]) / len(words) >= 0.6), None)
         if hit:
@@ -295,7 +289,7 @@ def measure(sessions, v: Path) -> dict:
         if prev and 0 <= t["ts"] - max(prev) < 600:
             gaps.append(t["ts"] - max(prev))
     n_main = len(main)
-    capture_count = sum(len(re.findall(r"(?m)^inbox/[^\n]+\.md\s*$", t["text"])) for _, t in written)
+    capture_count = sum(len(receipts(t)) for _, t in written)
     read_count = sum(operations(t).count("read") for _, t in reads)
     return {
         "sessions": n_main, "transcripts": len(work),
@@ -377,83 +371,6 @@ def hot_files(sessions) -> dict:
     return out
 
 
-def bench_rows(v: Path):
-    """(query, expected page title or "-", kind) per benchmark line. A third column names the kind of query
-    (exact, alias, paraphrase, superseded, …); "-" as the page means the wiki has no answer (kind "none")."""
-    f = v / "meta" / "audit" / "search-benchmark.tsv"
-    rows = []
-    for line in f.read_text(encoding="utf-8").splitlines() if f.exists() else []:
-        cols = [c.strip() for c in line.split("\t")]
-        if line.startswith("#") or len(cols) < 2 or not cols[0] or not cols[1]:
-            continue
-        rows.append((cols[0], cols[1], "none" if cols[1] == "-" else (cols[2] if len(cols) > 2 and cols[2] else "known")))
-    return rows
-
-
-def bench_engine(v: Path, rows, engine: str):
-    """One engine over the benchmark: hits in the top 1 and 3, by kind; no-answer queries it answered anyway
-    without the "may not be in Memex" warning; and how long a search took. None if the engine fell back."""
-    hit1 = hit3 = false_pos = 0
-    misses, kinds, took = [], {}, []
-    for query, want, kind in rows:
-        start = time.perf_counter()
-        terms, hits, _, fallback = retrieval.search(v, query, "default", engine)
-        hits, _ = retrieval.fold_covered(hits)
-        took.append(time.perf_counter() - start)
-        if fallback:
-            return {"unavailable": fallback}
-        if want == "-":
-            false_pos += not retrieval.weak(terms, hits)
-            continue
-        titles = [d["title"] for _, d in hits]
-        r = titles.index(want) + 1 if want in titles else None
-        k = kinds.setdefault(kind, [0, 0, 0])
-        k[0] += r == 1
-        k[1] += bool(r and r <= 3)
-        k[2] += 1
-        hit1 += r == 1
-        hit3 += bool(r and r <= 3)
-        if not (r and r <= 3):
-            misses.append(clean(f"{query!r} → {want} (rank {r or '-'})"))
-    took.sort()
-    return {"queries": sum(w != "-" for _, w, _ in rows), "hit1": hit1, "hit3": hit3, "misses": misses,
-            "kinds": kinds, "no_answer": sum(w == "-" for _, w, _ in rows), "false_positives": false_pos,
-            "median_ms": round(statistics.median(took) * 1000), "p95_ms": round(took[int(0.95 * (len(took) - 1))] * 1000)}
-
-
-def bench_brief(v, rows):
-    """Count traceable candidate passages separately from semantic support."""
-    from brief import brief
-    from knowledge import Wiki
-    wiki = Wiki(v)
-    hit1 = hit3 = traced = unexpected = 0
-    for query, want, _ in rows:
-        pages = brief(wiki, query, 3)["pages"]
-        if want == "-":
-            unexpected += any(p["claims"] for p in pages)
-            continue
-        for i, page in enumerate(pages):
-            if Path(page["path"]).stem == want:
-                hit1 += i == 0
-                hit3 += 1
-                traced += any("line" in ref for c in page["claims"] for ref in c["sources"])
-                break
-    return {"hit1": hit1, "hit3": hit3, "traced": traced, "unexpected_claims": unexpected}
-
-
-def bench(v: Path, offline=False):
-    """Keyword search over the vault's benchmark, and hybrid search over the same queries on the same vault when
-    it is switched on or a vector index exists."""
-    rows = bench_rows(v)
-    if not rows:
-        return None
-    b = bench_engine(v, rows, "keyword")
-    b["brief"] = bench_brief(v, rows)
-    if not offline and (ml.feature("search", v)["engine"] == "hybrid" or (v / ".memex" / "vectors.json").exists()):
-        b["hybrid"] = bench_engine(v, rows, "hybrid")
-    return b
-
-
 def health(v: Path) -> dict:
     pages = [p for p in ml.iter_files(v / "wiki", (".md",)) if ml.rel(p) not in ml.special(v)]
     conflicts = unreviewed = systems = verified = 0
@@ -487,7 +404,7 @@ def previous(v: Path, window: str):
             rows.append(json.loads(line))
         except ValueError:
             pass
-    rows = [r for r in rows if r.get("window") != window and r.get("schema_version") == 2]
+    rows = [r for r in rows if r.get("window") != window and r.get("schema_version") == 4]
     return rows[-1] if rows else None
 
 
@@ -510,6 +427,16 @@ def benchmark_lines(b, trend=lambda key: ""):
                    "(support requires human review)"
                    + (f", unexpected claims on {br['unexpected_claims']}/{b['no_answer']} no-answer queries"
                       if b["no_answer"] else ""))
+        if b.get("evidence"):
+            ev = b["evidence"]
+            out.append(f"- Expected phrase in a cited claim or displayed source on the target page: "
+                       f"{ev['first']}/{ev['queries']} in its first claim, {ev['found']}/{ev['queries']} in either, "
+                       f"{ev['in_source']}/{ev['queries']} in displayed source excerpts alone.")
+        pr = b["prompt"]
+        out.append(f"- Prompt recall (fresh session): hit@1 {pr['hit1']}/{pr['queries']}, "
+                   f"hit@2 {pr['hit2']}/{pr['queries']}, unwanted suggestions on "
+                   f"{pr['unwanted']}/{pr['quiet']} quiet cases.")
+        out.append(f"- Keyword search flagged {b['weak_on_known']}/{b['queries']} known questions as weak.")
         hy = b.get("hybrid")
         if hy and hy.get("unavailable"):
             out.append(f"- Hybrid search, same queries: not run ({hy['unavailable']})")
@@ -525,6 +452,8 @@ def render(r: dict) -> str:
     def trend(key, unit=""):
         if not p or p.get(key) is None or m.get(key) is None:
             return ""
+        if key.startswith("bench_") and p.get("bench_case_set") != m.get("bench_case_set"):
+            return ""
         return f" (was {p[key]}{unit} in {p['window']})"
 
     def val(x, unit=""):
@@ -533,7 +462,7 @@ def render(r: dict) -> str:
            "## Use", f"- Work sessions: {m['sessions']} ({m['transcripts']} transcripts with subagents); vault upkeep "
            f"sessions: {m['vault_sessions']}",
            f"- Looked something up: {m['lookup_sessions']} ({val(m['lookup_pct'], '%')}){trend('lookup_pct', '%')}; "
-           f"captured: {m['capture_sessions']} ({val(m['capture_pct'], '%')}){trend('capture_pct', '%')}; captured "
+           f"attempted capture: {m['capture_sessions']} ({val(m['capture_pct'], '%')}){trend('capture_pct', '%')}; attempted "
            f"without looking anything up: {m['capture_only_sessions']}",
            f"- Captures written: {m['captures']}{trend('captures')}; refused by the duplicate gate: "
            f"{m['gate_refusals']}; full page reads: {m['reads']}; captures per read: {val(m['captures_per_read'])}"
@@ -550,6 +479,8 @@ def render(r: dict) -> str:
     if m.get("recall_unopened"):
         out.append("- Shown at session start or on a prompt, never opened: "
                    + ", ".join(f"[[{p}]] ({n} sessions)" for p, n in m["recall_unopened"]))
+    if "interactive" in r:
+        out += ["", *memory_audit.lines(r["interactive"]), ""]
     out.extend(benchmark_lines(b, trend))
     out += ["", "## Re-discovery",
             f"- Captures repeating an earlier capture from another session: {m['recaptured']}{trend('recaptured')}"
@@ -570,6 +501,8 @@ def render(r: dict) -> str:
               f"{metrics['unconfirmed_captures']} unconfirmed captures, "
               f"{metrics['sessions_without_usage']} sessions without token usage"
               for agent, metrics in r.get("agents", {}).items()],
+            f"- Compressed transcripts: {r['coverage']['compressed']} included, "
+            f"{r['coverage']['compressed_unavailable']} skipped for lack of Python compression.zstd.",
             f"- Transcript coverage: {r.get('coverage', {}).get('unsupported', 0)} unsupported, "
             f"{r.get('coverage', {}).get('unreadable', 0)} unreadable, "
             f"{r.get('coverage', {}).get('parse_warnings', 0)} parse warnings. "
@@ -591,7 +524,11 @@ def render(r: dict) -> str:
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="memex audit")
     ap.add_argument("--benchmark-only", action="store_true",
-                    help="compare keyword search and briefs offline, without transcripts or writes")
+                    help="evaluate keyword search, cited evidence and prompt recall offline, without transcripts or writes")
+    ap.add_argument("--hybrid", action="store_true",
+                    help="also test the local vector engine in benchmark mode. Fail if unavailable")
+    ap.add_argument("--suite", help="benchmark only the selected split (default all, original rows are legacy)")
+    ap.add_argument("--compare", type=Path, help="fail on any check lost since a JSON benchmark")
     ap.add_argument("--since")
     ap.add_argument("--until")
     ap.add_argument("--days", type=int)
@@ -603,15 +540,27 @@ def main(argv=None):
     v = ml.vault()
     if a.benchmark_only:
         if a.since or a.until or a.days is not None or a.lookups or a.report or a.record:
-            ap.error("--benchmark-only accepts only --json")
-        result = bench(v, offline=True)
+            ap.error("--benchmark-only accepts only --json, --suite, --hybrid and --compare")
+        try:
+            result = bench(v, benchmark_only=True, suite=a.suite, hybrid=a.hybrid)
+            if not result and (a.suite or a.compare or a.hybrid):
+                ap.error("no benchmark cases selected")
+            lost = compare(json.loads(a.compare.read_text(encoding="utf-8")), result) if a.compare else []
+        except (ValueError, OSError) as e:
+            ap.error(clean(str(e)))
+        if a.compare:
+            result["regressions"] = lost
         if a.json:
             print(json.dumps(result, indent=2))
         elif result:
-            print("\n".join(benchmark_lines(result)))
+            print("\n".join([*benchmark_lines(result), *review_lines(result)]))
+            if a.compare:
+                print(f"{len(lost)} case(s) regressed or missing", *lost, sep="\n")
         else:
             print("No benchmark rows in meta/audit/search-benchmark.tsv")
-        return 0
+        return int(bool(lost))
+    if a.suite or a.compare or a.hybrid:
+        ap.error("--suite, --hybrid and --compare require --benchmark-only")
     if a.days is None:
         a.days = 14
     today = datetime.date.today()
@@ -635,9 +584,14 @@ def main(argv=None):
         return 0
     m = measure(sessions, v)
     m["hot_files"] = hot_files(sessions)
-    b = bench(v)
+    try:
+        b = bench(v)
+    except ValueError as e:
+        ap.error(clean(str(e)))
     m["bench_hit1"], m["bench_hit3"] = (b["hit1"], b["hit3"]) if b else (None, None)
-    r = {"generated": today.isoformat(), "window": window, "metrics": m, "health": health(v), "bench": b,
+    m["bench_case_set"] = b["case_set"] if b else None
+    r = {"interactive": memory_audit.interactive(sessions, v), "generated": today.isoformat(), "window": window,
+         "metrics": m, "health": health(v), "bench": b,
          "previous": previous(v, window), "coverage": coverage,
          "agents": {agent: measure([s for s in sessions if s["agent"] == agent], v)
                     for agent in ("claude", "codex")}}
@@ -651,7 +605,8 @@ def main(argv=None):
         dest.write_text("---\ntype: audit-report\n---\n" + render(r) + "\n", encoding="utf-8")
         print(f"report written: {ml.rel(dest)}")
     if a.record:
-        line = {"date": today.isoformat(), "window": window, "schema_version": 2,
+        line = {"date": today.isoformat(), "window": window, "schema_version": 4,
+                "interactive": {k: value for k, value in r["interactive"].items() if k != "review"},
                 "agent_coverage": ["claude", "codex"], **{k: m.get(k) for k in KEYS}}
         with open(v / ".memex" / "audit.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(line) + "\n")

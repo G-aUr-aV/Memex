@@ -23,8 +23,10 @@ def cmd_search(a):
     folded = 0
     if not a.all_sources:
         hits, folded = fold_covered(hits)
+    uncertain = weak(terms, hits, query)
     if a.json:
-        print(json.dumps([{"path": d["path"], "title": d["title"], "summary": str(d["fm"].get("summary") or ""),
+        print(json.dumps([{"weak": uncertain or bool(d.get("context_only")), "context_only": bool(d.get("context_only")),
+                           "path": d["path"], "title": d["title"], "summary": str(d["fm"].get("summary") or ""),
                            "lines": d["body"].count("\n") + 1, "score": s, "snippet": snippet(d["body"], terms),
                            "inbox": d["path"].startswith("inbox/"), "terms_found": term_cover(d, terms)[0],
                            "terms_asked": term_cover(d, terms)[1]}
@@ -34,9 +36,10 @@ def cmd_search(a):
         print(f"No matches for {query!r} in {', '.join(SCOPES[a.scope])}/. Try synonyms, fewer terms, or --in all.")
         return
     note = ""
-    if partial and weak(terms, hits):
+    if uncertain:
         found, asked = term_cover(hits[0][1], terms)
-        note = (f" (no page has every term; the closest has only {found} of {asked}, so this may not be in Memex: "
+        prefix = "no page has every term; " if partial else ""
+        note = (f" ({prefix}the closest has only {found} of {asked}, so this may not be in Memex: "
                 "check the summaries before relying on these)")
     elif partial:
         note = " (no page has every term; showing partial matches)"
@@ -47,6 +50,8 @@ def cmd_search(a):
     for _, d in hits[:a.limit]:
         summary = str(d["fm"].get("summary") or d["fm"].get("why") or "")
         tag = " [inbox: captured, not compiled or reviewed yet]" if d["path"].startswith("inbox/") else ""
+        if d.get("context_only"):
+            tag += " [named page, partial context only]"
         status = str(d["fm"].get("status") or "")
         if status in RETIRED:
             by = " ".join(as_list(d["fm"].get("superseded_by")))

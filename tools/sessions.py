@@ -14,12 +14,18 @@ import fnmatch
 import json
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import memexlib as ml  # noqa: E402
 from secretscan import redact  # noqa: E402
+
+try:
+    from compression import zstd  # Python 3.14+, optional on some builds
+except ImportError:
+    zstd = None
 
 LEDGER = Path(".memex") / "sessions.jsonl"
 MAX_PROMPTS, MAX_COMMANDS, MAX_FILES, MAX_PROMPT_CHARS, MAX_ANSWER_CHARS, MAX_FINAL_CHARS = 20, 40, 60, 600, 900, 1500
@@ -89,15 +95,31 @@ def load(v: Path):
         if not sid:
             continue
         if rec.get("event") == "session":
-            first = sessions.get(sid, {}).get("first_ts", rec.get("ts"))
+            prior = sessions.get(sid, {})
+            first = prior.get("first_ts", rec.get("ts"))
+            if not rec.get("transcript_path") and prior.get("transcript_path"):
+                rec["transcript_path"] = prior["transcript_path"]
+            done.pop(sid, None)  # a resumed thread may contain new findings
             sessions[sid] = {**rec, "first_ts": first}
         elif rec.get("event") == "harvested":
             done[sid] = rec
-    return sorted(({**r, "harvested": done.get(s)} for s, r in sessions.items()), key=lambda r: r.get("first_ts") or "")
+    # Time-ordered identifiers often share the first eight characters. Comparing
+    # adjacent sorted IDs suffices to distinguish even sessions started together.
+    ids = sorted(sessions)
+    for i, sid in enumerate(ids):
+        size = 8
+        for other in ids[max(0, i - 1):i + 2]:
+            if other != sid:
+                size = max(size, 1 + len(os.path.commonprefix([sid, other])))
+        sessions[sid].update(ref=sid[:size], harvested=done.get(sid))
+    return sorted(sessions.values(), key=lambda r: r.get("first_ts") or "")
 
 
 def find(v: Path, prefix: str):
     hits = [r for r in load(v) if r["session_id"].startswith(prefix)]
+    for r in hits:
+        if r["session_id"] == prefix:
+            return r
     if len(hits) != 1:
         raise ml.VaultError(f"{'no' if not hits else 'several'} session(s) match {prefix!r}; use more of the id "
                             "(memex harvest lists them)")
@@ -119,15 +141,57 @@ def _text(content) -> str:
     return ""
 
 
-def _objects(path: Path):
-    with open(path, encoding="utf-8", errors="ignore") as f:
-        for line in f:
-            try:
-                obj = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(obj, dict):
-                yield obj
+def transcript_path(path):
+    """Resolve a previously recorded Codex path after compression or archiving.
+    Only try the same filename inside the active Codex home. Never search by partial id.
+    """
+    if not path:
+        return None
+    p = Path(path)
+    if p.exists() or p.is_symlink():
+        return p
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    candidates = [p]
+    archive = home / "archived_sessions"
+    if home / "sessions" in p.parents and p.name.startswith("rollout-") and not archive.is_symlink():
+        candidates.append(archive / p.name)
+    for candidate in candidates:
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
+        if candidate.suffix == ".jsonl":
+            packed = candidate.with_suffix(".jsonl.zst")
+            if packed.is_file() and not packed.is_symlink():
+                return packed
+    return p
+
+
+def lines(path):
+    path = Path(path)
+    if path.name.endswith(".jsonl.zst"):
+        if zstd is None:
+            raise OSError("reading compressed transcripts needs Python with compression.zstd")
+        try:
+            with zstd.open(path, "rt", encoding="utf-8", errors="ignore") as stream:
+                yield from stream
+        except (EOFError, zstd.ZstdError) as e:
+            raise OSError("unreadable compressed transcript") from e
+    else:
+        with path.open(encoding="utf-8", errors="ignore") as stream:
+            yield from stream
+
+
+def _objects(path: Path, strict=False):
+    for line in lines(path):
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            if strict and line.strip():
+                raise
+            continue
+        if isinstance(obj, dict):
+            yield obj
+        elif strict:
+            raise ValueError("invalid transcript record")
 
 
 def _js_string(lit: str) -> str:
@@ -161,30 +225,144 @@ def _shell(cmd) -> str:
     return str(cmd or "")
 
 
-CAPTURE = re.compile(r"(?:^|[\s;&|(`'\"])(?:memex|memex\.py['\"]?)\s+capture\b")
+def command_event(payload):
+    """Codex records the executed shell separately from the model's (possibly dynamic) JS."""
+    item = payload.get("item")
+    if (payload.get("type") == "item_completed" and isinstance(item, dict)
+            and item.get("type") == "CommandExecution" and isinstance(item.get("command"), (str, list))):
+        return item
+    return None
+
+
+def owner_text(text):
+    """Codex also sends workspace instructions and skill bodies in the user role."""
+    text = unwrap(text)
+    if text.startswith(("# AGENTS.md instructions", "<skill>", "<agent-message")) or WRAPPER.match(text):
+        return ""
+    return text
+
+
+MEMORY_CUE = re.compile(r"\b(?:memex|memorize|remember\s+(?:for|this|that|my))\b|\b(?:save|store|capture|recall|check)\b"
+                        r"[^\n]{0,60}\b(?:memory|wiki|knowledge base)\b", re.I)
+
+
+DECISION_CUE = re.compile(
+    r"\b(?:i (?:would )?prefer|i (?:chose|choose)|from now on|going forward|(?:always|never) (?:use|keep)"
+    r"|keep (?:[\w-]+ ){0,5}(?:private|local-only|offline|read-only)"
+    r"|(?:do not|don['’]t|never) (?:publish|disclose|share|expose|upload)"
+    r"|as (?:my|our|the) default|switch (?:back )?to|across (?:all |my )?projects|keep using"
+    r"|let['’]s (?:go with|switch|choose|use)|remember (?:this|that|my))\b", re.I)
+
+
+def capture_title(cmd):
+    m = re.search(r"--title(?:\s+|=)([\"'])(.*?)\1", cmd)
+    return m.group(2) if m else ""
+
+
+RECEIPT = re.compile(r"^inbox/([^/\r\n]+\.md)[ \t]*\r?$", re.M)
+
+
+def receipts(tool):
+    """Only a completed capture can earn credit. A shell can print several paths at once."""
+    if tool.get("pending") or tool.get("failed") or "capture" not in tool.get("memex_ops", ()):
+        return []
+    return RECEIPT.findall(tool["text"])[:tool["memex_ops"].count("capture")]
+
+
+HEREDOC = re.compile(r"(?<!<)<<-?\s*['\"]?([A-Za-z_]\w*)['\"]?(?:\s|$)")
+ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
+
+
+def memex_ops(cmd):
+    """Recognize common command positions without treating quoted examples or here-docs as actions.
+    Shell expansions and dynamically constructed command names remain unknown. Never run transcript text.
+    """
+    if "memex" not in cmd:
+        return []
+    keep, ends = [], []
+    for line in cmd.splitlines():
+        if ends:
+            if line.strip() == ends[0]:
+                ends.pop(0)
+            continue
+        keep.append(line)
+        ends.extend(HEREDOC.findall(line))
+    lex = shlex.shlex("\n".join(keep).replace("\\\n", " "), posix=True, punctuation_chars=";&|()\n")
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    lex.commenters = ""
+    ops, state = [], "start"
+    comment = False
+    try:
+        for word in lex:
+            if "\n" in word and not word.strip(";&|()\n"):
+                comment = False
+            if comment or word.startswith("#"):
+                comment = True
+            elif word and not word.strip(";&|()\n"):
+                state = "start"
+            elif state == "start":
+                if word in ("if", "then", "else", "do", "env", "command", "{", "!") or ASSIGNMENT.match(word):
+                    continue
+                if re.fullmatch(r"python(?:3(?:\.\d+)?)?", os.path.basename(word)):
+                    continue
+                state = "command" if os.path.basename(word) in ("memex", "memex.py") else "args"
+            elif state == "command":
+                if re.fullmatch(r"[a-z][\w-]*", word):
+                    ops.append(word)
+                state = "args"
+    except ValueError:
+        pass  # an incomplete preview may still contain earlier complete commands
+    return ops
 
 
 def digest(path) -> dict:
+    try:
+        return _digest(path)
+    except (OSError, ValueError, TypeError, AttributeError):
+        # A compressed or temporarily unreadable file is never safe to mark trivial.
+        return dict(_digest(None), missing=False, unparsed=True)
+
+
+def _digest(path) -> dict:
     """Extract what a session did. Never raises for odd content; a missing file gives an empty digest."""
     d = {"prompts": [], "turns": [], "files": [], "commands": [], "commits": [], "final": "", "tool_calls": 0,
-         "started": "", "ended": "", "branch": "", "missing": False, "unparsed": False, "captured": 0}
-    p = Path(path) if path else None
-    if not p or not p.is_file():
+         "started": "", "ended": "", "branch": "", "missing": False, "unparsed": False, "attempted": False,
+         "memory_cue": False, "turn_count": 0}
+    p = transcript_path(path)
+    if not p or not p.is_file() or p.is_symlink():
         d["missing"] = True
         return d
 
+    def scrub(t):
+        text, labels = redact(t)
+        d["redactions"] = sorted(set(d.get("redactions", [])) | set(labels))
+        return text
+
     def prompt(t):
-        t = unwrap(t or "")
-        if not t or WRAPPER.match(t) or (d["prompts"] and d["prompts"][-1] == t[:MAX_PROMPT_CHARS]):
+        t = owner_text(t or "")
+        if not t:
             return
-        if len(d["prompts"]) < MAX_PROMPTS:
-            d["prompts"].append(t[:MAX_PROMPT_CHARS] + ("…" if len(t) > MAX_PROMPT_CHARS else ""))
-            d["turns"].append({"prompt": d["prompts"][-1], "answer": ""})
+        if MEMORY_CUE.search(t) or DECISION_CUE.search(t):
+            d["memory_cue"] = True
+        t = scrub(t)
+        clipped = t[:MAX_PROMPT_CHARS] + ("…" if len(t) > MAX_PROMPT_CHARS else "")
+        if d["prompts"] and d["prompts"][-1] == clipped and not d["turns"][-1]["answer"]:
+            return
+        d["turn_count"] += 1
+        if len(d["prompts"]) >= MAX_PROMPTS:
+            # Retain the initial goal and the latest decisions, without attributing
+            # the last answer to an unrelated earlier question.
+            del d["prompts"][1]
+            del d["turns"][1]
+        d["prompts"].append(clipped)
+        d["turns"].append({"prompt": clipped, "answer": "", "number": d["turn_count"]})
 
     def answer(t):
         t = (t or "").strip()
         if not t:
             return
+        t = scrub(t)
         d["final"] = t
         if d["turns"]:  # the agent's last words in each turn usually hold the finding, not just the final reply
             d["turns"][-1]["answer"] = t[:MAX_ANSWER_CHARS] + ("…" if len(t) > MAX_ANSWER_CHARS else "")
@@ -198,11 +376,12 @@ def digest(path) -> dict:
         cmd = cmd.strip()
         if not cmd:
             return
-        short = cmd.splitlines()[0][:300] + (" …" if len(cmd) > 300 or "\n" in cmd else "")
-        if CAPTURE.search(cmd):
-            d["captured"] += 1  # the session already put its findings in the inbox
+        short = scrub(cmd.splitlines()[0])[:300] + (" …" if len(cmd) > 300 or "\n" in cmd else "")
+        if "capture" in memex_ops(cmd):
+            d["attempted"] = True
         if "git commit" in cmd:
-            d["commits"].append(short)
+            if short not in d["commits"]:
+                d["commits"].append(short)
         elif len(d["commands"]) < MAX_COMMANDS:
             d["commands"].append(short)
 
@@ -218,7 +397,7 @@ def digest(path) -> dict:
     def tool(name, inp):
         d["tool_calls"] += 1
         name = str(name or "")
-        if name == "exec" and isinstance(inp, dict) and isinstance(inp.get("input"), str):
+        if name.rsplit(".", 1)[-1] == "exec" and isinstance(inp, dict) and isinstance(inp.get("input"), str):
             code_mode(inp["input"])
             return
         if not isinstance(inp, dict):
@@ -233,12 +412,30 @@ def digest(path) -> dict:
             shell_cmd(_shell(inp.get("command") if inp.get("command") is not None else inp.get("cmd")))
 
     records = known = 0
-    for obj in _objects(p):
-        records += 1
+    for obj in _objects(p, strict=True):
+        if obj.get("type") not in ("session_meta", "turn_context", "token_usage_record"):
+            records += 1
         ts = str(obj.get("timestamp") or "")
         if ts:
             d["started"] = d["started"] or ts
             d["ended"] = ts
+        if obj.get("type") == "event_msg" and isinstance(obj.get("payload"), dict):
+            event = obj["payload"]
+            change = event.get("item")
+            if (event.get("type") == "item_completed" and isinstance(change, dict)
+                    and change.get("type") == "FileChange" and change.get("status") == "completed"):
+                known += 1
+                for file in change.get("changes") or {}:
+                    if isinstance(file, str):
+                        add_file(file)
+            item = command_event(event)
+            if item:
+                known += 1
+                cmd = _shell(item["command"])
+                if "capture" in memex_ops(cmd):
+                    d["attempted"] = True
+                if "git commit" in cmd and item.get("exit_code") == 0:
+                    shell_cmd(cmd)
         if isinstance(obj.get("message"), dict) and obj.get("type") in ("user", "assistant"):  # Claude Code
             known += 1
             if obj.get("isSidechain") or obj.get("isMeta"):
@@ -266,7 +463,7 @@ def digest(path) -> dict:
                 t = _text(pl.get("content"))
                 if pl.get("role") == "user":
                     prompt(t)
-                elif pl.get("role") == "assistant":
+                elif pl.get("role") == "assistant" and pl.get("phase") != "commentary":
                     answer(t)
             elif kind in ("function_call", "custom_tool_call", "local_shell_call"):
                 args = pl.get("arguments") or pl.get("input") or pl.get("action") or {}
@@ -277,13 +474,32 @@ def digest(path) -> dict:
                         args = {"input": args}
                 tool(pl.get("name") or kind, args)
     d["final"] = d["final"][:MAX_FINAL_CHARS] + ("…" if len(d["final"]) > MAX_FINAL_CHARS else "")
-    d["unparsed"] = records >= 5 and not known  # a format this parser doesn't know: never treat it as trivial
+    d["unparsed"] = records > 0 and not known  # a format this parser doesn't know: never treat it as trivial
     return d
+
+
+def worthwhile(d, minimum):
+    return (d["unparsed"] or d["attempted"] or d["memory_cue"] or bool(d["files"] or d["commits"])
+            or (d["tool_calls"] >= minimum and not d["missing"]))
+
+
+def can_skip(rec, d):
+    """Recheck capture results only for --skip-captured. A receipt covers at most one turn."""
+    if d["unparsed"] or not d["attempted"] or d["turn_count"] != 1:
+        return False
+    import audit
+    try:
+        s = audit.parse(transcript_path(rec["transcript_path"]), rec.get("agent"))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+    caps = [t for t in s["tools"] if "capture" in t["memex_ops"]]
+    return bool(caps) and not s["warnings"] and all(
+        len(receipts(t)) >= t["memex_ops"].count("capture") for t in caps)
 
 
 def render(rec: dict, d: dict, domain: str):
     """(file name, markdown, redacted labels) for a session digest, ready for inbox/."""
-    short = rec["session_id"][:8]
+    short = rec.get("ref") or rec["session_id"][:8]
     date = (d["started"] or rec.get("first_ts") or now())[:10]
     title = re.sub(r"\s+", " ", BAD_NAME.sub(" ", f"Session {rec.get('repo') or 'unknown'} {short}")).strip()
     fm = ["---", f"title: {json.dumps(title)}", f"source: {json.dumps(rec.get('agent', 'agent') + ' session ' + rec['session_id'])}",
@@ -297,7 +513,10 @@ def render(rec: dict, d: dict, domain: str):
             f"- agent: {rec.get('agent', '')} · repo: {rec.get('repo', '')} · branch: {d['branch'] or '-'}",
             f"- folder: {rec.get('cwd', '')}",
             f"- from {d['started'] or '?'} to {d['ended'] or '?'} · {d['tool_calls']} tool calls", ""]
-    for i, turn in enumerate(d["turns"], 1):
+    if d["turn_count"] > len(d["turns"]):
+        body.append(f"({d['turn_count'] - len(d['turns'])} intermediate turns omitted.)")
+    for turn in d["turns"]:
+        i = turn["number"]
         body += [f"## Turn {i}", f"**Owner:** {turn['prompt']}", ""]
         if turn["answer"]:
             body += [f"**Agent:** {turn['answer']}", ""]
@@ -310,4 +529,4 @@ def render(rec: dict, d: dict, domain: str):
         if lines:
             body += [f"## {heading}", *lines, ""]
     text, labels = redact("\n".join(fm + body))
-    return f"{date} {title}.md", text, labels
+    return f"{date} {title}.md", text, sorted(set(labels) | set(d.get("redactions", [])))

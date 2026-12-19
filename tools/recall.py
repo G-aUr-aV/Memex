@@ -2,12 +2,13 @@
 import datetime
 import math
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import memexlib as ml
 from memexlib import as_list, frontmatter, iter_files, rel
-from retrieval import RETIRED, STOP, docs, is_source, words
+from retrieval import (PROMPT_GENERIC, PROMPT_MACHINE, RETIRED, STOP, WORD, anchored, docs, focus_words, intent,
+                       is_source, missing_qualifier, phrase_in, prefer, words)
 
 
 def norm_repo(s: str) -> str:
@@ -61,6 +62,33 @@ def recall_line(p: Path, fm: dict) -> str:
     return "\n".join([head] + [f"  - {x}" for x in items[1:]])
 
 
+def pending_hint(v, name, slug, titles):
+    """Only expose a count. Unreviewed text and filenames must never become hook instructions."""
+    inbox = v / "inbox"
+    if inbox.is_symlink():
+        return ""
+    titles = {t.casefold() for t in titles}
+    matched = 0
+    for path in inbox.glob("*.md"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            with path.open(encoding="utf-8", errors="replace") as stream:
+                meta, _ = frontmatter(stream.read(4096))
+        except OSError:
+            continue  # a concurrent inbox run may have filed it
+        if meta.get("source_type") != "capture":
+            continue
+        project = str(meta.get("project") or "").casefold()
+        target = str(meta.get("target") or "").removeprefix("[[").removesuffix("]]")
+        if (project and project in (name.casefold(), slug)) or target.casefold() in titles:
+            matched += 1
+    if not matched:
+        return ""
+    return (f"Memex has {matched} unreviewed project capture(s). Check `memex search --in inbox <repo or page name>` "
+            "for recent changes. Verify before relying on them.")
+
+
 def recall(cwd: Path) -> str:
     """What the wiki knows about the repo at cwd (for SessionStart in other repos); "" when nothing matches.
     Pages match on `repo:`, `repos:` or `applies_to:` (or a title/alias equal to the repo's name). Playbooks come
@@ -91,11 +119,14 @@ def recall(cwd: Path) -> str:
             score = 1
         if score:
             found.append((str(fm.get("type", "")) == "playbook", score, str(fm.get("updated") or ""), p, fm, body))
+    hint = pending_hint(v, name, slug, {p.stem for _, _, _, p, _, _ in found})
     if not found:
-        return ""
+        return hint
     found.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)  # playbooks, best match, most recently updated
     picked = found[:int(ml.feature("recall", v).get("max_pages", 3))]
     lines = [f"## Memex: what the owner's knowledge base says about `{name}`"]
+    if hint:
+        lines.append(hint)
     books = [x for x in picked if x[0]]
     if books:
         lines.append("Before building, testing or running anything here:")
@@ -122,8 +153,8 @@ def recall(cwd: Path) -> str:
     if len(lines) > RECALL_MAX_LINES:
         cut = len(lines) - (RECALL_MAX_LINES - 1)
         lines = lines[:RECALL_MAX_LINES - 1] + [f"({cut} more line(s) cut to fit: read the pages above for the rest.)"]
-    lines = lines + ["More: `memex read \"<Page>\"` · `memex related \"<Page>\"`. Capture what you learn with "
-                          "`memex capture`; this session is also recorded for /harvest when it ends."]
+    lines = lines + ["More: `memex read \"<Page>\"` · `memex related \"<Page>\"`. Before finishing, capture new, "
+                          "verified findings with `memex capture` and check the inbox receipt."]
     return "\n".join(lines)
 
 
@@ -188,81 +219,145 @@ def mark_shown(v: Path, sid: str, pages):
 
 PROMPT_NOISE = [re.compile(r"<system-reminder[^>]*>.*?(</system-reminder[^>]*>|$)", re.S),
                 re.compile(r"<pasted_content[^>]*>.*?(</pasted_content>|$)", re.S), re.compile(r"https?://\S+")]
-# A turn the harness started (a subagent's report, a background-task notice) is not the owner asking about anything.
-PROMPT_MACHINE = re.compile(r"<(agent-message|task-notification)\b")
+TOOL_TAG = re.compile(r"\[[@$]([^\]\n]+)\]\((?:(?:plugin|app)://[^)\n]+|[^)\n]*/SKILL\.md)\)")
 PROMPT_PATH = re.compile(r"(?:~|/)?(?:[\w.@-]+/){2,}([\w.@-]+/)?([\w.@-]+)")  # keep a path's last two parts
 PROMPT_PACKAGE = re.compile(r"\b(?:com|org|net|io)\.(?:[a-z0-9_]+\.)+")  # com.acme.pay.Foo -> Foo
-PROMPT_MIN_SCORE, PROMPT_RARE = 6.5, 2  # summed IDF over the compiled pages; "rare" = in at most 2 of them
-PROMPT_GENERIC = set(words("""see save saved each set up local level request result use used using store stored current add added
-adding create created make made new old get got run running check fix fixed issue error why how what does do done can could should
-would will need want way case also just like more one two first last now then still only all any some same other our your my me we
-you they this that these those there here which who when where after before about into over under without within per hey ok okay
-please let thing work working works change changes changed review staged code help tell give look looking think know sure right
-wrong problem able time call called calls value values data list type return returns because since while again already even very
-much many really id ids"""))  # words that say nothing about which page a request is about
 
 
 def keep_word(w: str) -> bool:
     return w not in STOP and w not in PROMPT_GENERIC and len(w) > 1 and not (w.isdigit() and len(w) < 4)
 
 
-def prompt_words(prompt: str):
+def clean_prompt(prompt: str, *, labels=True):
     """The prompt's words in order, without pasted blocks, URLs, path prefixes and package names."""
-    p = prompt
+    p = prompt[:12000]
     for rx in PROMPT_NOISE:
         p = rx.sub(" ", p)
+    # Use visible labels for playbooks. Opaque package identifiers are not a second request.
+    p = TOOL_TAG.sub(r" \1 " if labels else " ", p)
     p = PROMPT_PATH.sub(lambda m: " ".join(x for x in m.groups() if x), p)
     p = PROMPT_PACKAGE.sub(" ", p)
-    seq = words(p[:3000])
-    return seq, {w for w in seq if keep_word(w)}
+    return p[:3000]
 
 
-def phrase_in(seq, name) -> bool:
-    n = len(name)
-    return any(seq[i:i + n] == name for i in range(len(seq) - n + 1))
+PROJECT_CUE = re.compile(r"\b(?:app|project|repo|service|package|extension|install|deploy|remove|uninstall)\b", re.I)
+TECHNICAL_CUE = re.compile(r"\b(?:api|cli|sdk|webhook|endpoint|plugin|server|import|export|database|"
+                           r"dashboard|cache|login|config|sync|backup|backups)\b", re.I)
 
 
-def prompt_matches(v: Path, prompt: str, skip=()):
-    """Compiled pages a request is clearly about, best first. A page qualifies when the prompt names it (its title or
-    an alias as a phrase, or a single-word alias), or when the prompt's words in the page's title, aliases and summary
-    are rare among the compiled pages: summed IDF >= PROMPT_MIN_SCORE with 2+ words found in at most PROMPT_RARE
-    pages. Generic words and body text don't count: long prompts would match almost any body. The second page is
-    kept only if it is named too or scores within 60% of the first."""
-    seq, ws = prompt_words(prompt)
-    if len(ws) < 2:
-        return []
-    pages = [d for d in docs(v, "wiki") if not is_source(d)
-             and str(d["fm"].get("status", "")) not in RETIRED]
-    head = {d["title"]: {w for w in set(d["fields"]["title"]) | set(d["fields"]["aliases"]) | set(d["fields"]["summary"])
-                         if keep_word(w)} for d in pages}
-    df = {}
-    for h in head.values():
-        for w in h:
-            df[w] = df.get(w, 0) + 1
-    n = len(pages)
-    found = []
-    for d in pages:
-        if d["title"] in skip:
+def named_length(names, seq, ws, proper, explicit):
+    """Avoid turning ordinary nouns and plurals into project names in unrelated sentences."""
+    best = 0
+    for name in names:
+        if not ws.intersection(name) or not phrase_in(seq, name):
             continue
-        aliases = [words(x) for x in as_list(d["fm"].get("aliases"))]
-        titles = [words(d["title"]), words(str(d["fm"].get("title") or ""))]
-        named = (any(len(x) >= 2 and phrase_in(seq, x) for x in titles + aliases)
-                 or any(len(x) == 1 and len(x[0]) >= 3 and x[0] in ws for x in aliases))
-        hit = ws & head[d["title"]]
-        score = sum(math.log((n + 1) / df[w]) for w in hit)
-        rare = sum(1 for w in hit if df[w] <= PROMPT_RARE)
-        if named or (score >= PROMPT_MIN_SCORE and rare >= 2):
-            found.append((named, score, d))
-    found.sort(key=lambda x: (not x[0], -x[1], x[2]["path"]))
+        if len(name) > 1:
+            best = max(best, len(name))
+        elif len(name[0]) >= 3 and (explicit or name[0] in proper):
+            best = max(best, 1)
+    return best
+
+
+def prompt_pages(v):
+    """Precompute once per benchmark. Live hooks read the current vault each time."""
+    pages = []
+    df = Counter()
+    for doc in docs(v, "wiki"):
+        if is_source(doc) or str(doc["fm"].get("status", "")) in RETIRED:
+            continue
+        fields = doc["fields"]
+        title = set(fields["title"] + fields["aliases"])
+        head = title.union(fields["summary"], fields["headings"])
+        body = head.union(fields["body"])
+        df.update(body)
+        names = [name for name in doc["names"] if name]
+        for key in ("repo", "repos") if doc["fm"].get("type") in ("project", "system") else ():
+            for repo in as_list(doc["fm"].get(key)):
+                handle = words(norm_repo(repo).split("/")[-1])
+                if len(handle) > 1 and any(w in title for w in handle):
+                    names.append(handle)
+        singles = [x for x in [doc["title"], str(doc["fm"].get("title") or ""), *as_list(doc["fm"].get("aliases"))]
+                   if len(words(x)) == 1]
+        pages.append((doc, names, singles, title, head, body))
+    return pages, df
+
+
+def prompt_matches(v: Path, prompt: str, skip=(), *, index=None):
+    """Prefer names. Short topic queries can also match distinctive, co-located terms.
+    Do not let long prompts accumulate points from disconnected facts."""
+    if PROMPT_MACHINE.search(PROMPT_NOISE[0].sub(" ", prompt[:12000])):
+        return []
+    cleaned = clean_prompt(prompt)
+    seq = words(cleaned)
+    ws = {w for w in seq if keep_word(w)}
+    tokens = set(WORD.findall(cleaned))
+    explicit = len(focus_words(seq)) == 1 or bool(PROJECT_CUE.search(cleaned))
+    technical = bool(TECHNICAL_CUE.search(cleaned))
+    indefinite = {b for a, b in zip(seq, seq[1:]) if a in ("a", "an")}
+    if not ws:
+        return []
+    pages, df = prompt_pages(v) if index is None else index
+    n = len(pages)
+    unknown = missing_qualifier(cleaned, df)
+    rare = {w for w in ws if df[w] <= max(2, n // 10)}
+    weight = {w: math.log((n + 1) / (df[w] + 1)) for w in ws}
+    found = []
+    purpose = intent(cleaned)
+    plain = None
+    if TOOL_TAG.search(prompt, 0, 12000) and purpose not in ("decision", "incident", "history"):
+        plain = words(clean_prompt(prompt, labels=False))
+    for doc, names, singles, title, head, body in pages:
+        if doc["title"] in skip:
+            continue
+        hit = body & ws
+        anchored_words = head & ws
+        proper = {words(x)[0] for x in singles if x in tokens and x != x.lower()}
+        # In terse project queries an ordinary lower-case noun needs more
+        # context, e.g. another term in the project, or a software operation.
+        if doc["fm"].get("type") in ("project", "system") and len(ws) <= 10:
+            for single in singles:
+                name = words(single)[0]
+                if name in ws - indefinite and (technical or (len(seq) == 2 and seq[0] == name and hit - title)):
+                    proper.add(name)
+        named = named_length(names, seq, ws, proper, explicit)
+        if plain is not None and doc["fm"].get("type") in ("decision", "incident"):
+            if not (title & ws & set(plain)):
+                continue
+            named = named_length(names, plain, ws, proper, explicit)
+        if not named:
+            # In long prose, a partial name needs a unique title term corroborated by
+            # several distinctive words in the summary or headings, not scattered body hits.
+            specific = (len(title & ws) >= 2 and any(df[w] == 1 for w in title & ws)
+                        and len(anchored_words & rare) >= 3 and 3 * len(anchored_words) >= len(ws))
+            if (len(ws) > 10 and not specific) or len(hit) < 2 or (unknown and len(anchored_words) < 3):
+                continue
+            if not specific and 3 * len(hit) < 2 * len(ws) and not anchored(doc, ws):
+                continue
+            if len(seq) > 15 and (len(title & hit) < 2 or len(hit & rare) < 2):
+                continue
+            if not (hit & rare) and len(anchored_words) < 2:
+                continue
+            # Body-only matches require multiple discriminating words in one passage.
+            if len(anchored_words) < 2:
+                if not anchored_words and len(hit) < 3:
+                    continue
+                lines = (set(words(line)) for line in doc["body"].splitlines() if len(line) <= 500)
+                if not any(len(hit & line) >= 2 and len(rare & line) >= (1 if title & hit else 2)
+                           for line in lines):
+                    continue
+        score = sum(weight[w] * (3 if w in title else 2 if w in head else 1) for w in sorted(hit))
+        # A single product name shouldn't crowd out its more specific playbook.
+        found.append((named, score * prefer(doc, purpose, ws), doc))
+    found.sort(key=lambda x: (-int(x[0] >= 2), -x[1], -x[0], x[2]["path"]))
+    if found and seq in found[0][2]["names"]:
+        return [d for _, _, d in found if seq in d["names"]]
     if len(found) > 1 and not found[1][0] and found[1][1] < 0.6 * found[0][1]:
         found = found[:1]
-    return [d for _, _, d in found]
+    return [doc for _, _, doc in found]
 
 
 def prompt_recall(v: Path, prompt: str, sid: str) -> str:
     """Context for one prompt: up to 2 compiled pages it is clearly about that this session hasn't been shown yet."""
-    if PROMPT_MACHINE.search(PROMPT_NOISE[0].sub(" ", prompt)):
-        return ""
     picks = prompt_matches(v, prompt, skip=shown_pages(v, sid))[:PROMPT_MAX_PAGES]
     if not picks:
         return ""

@@ -36,10 +36,15 @@ def docs(v: Path, scope: str):
             fm, body = frontmatter(text)
             offset = text.count("\n") - body.count("\n")
             heads = [l.lstrip("#").strip() for l in body.splitlines() if l.startswith("#")]
+            aliases = as_list(fm.get("aliases"))
+            if scope == "inbox":
+                # A capture may not mention its project in the body. Keep this out
+                # of the default corpus used by the capture duplicate gate.
+                aliases += [str(fm.get(k) or "") for k in ("project", "target")]
             yield {"path": r, "offset": offset, "title": p.stem, "fm": fm, "body": body,
                    "names": [words(p.stem), words(str(fm.get("title") or ""))] + [words(x) for x in as_list(fm.get("aliases"))],
                    "fields": {
-                "title": words(p.stem), "aliases": words(" ".join(as_list(fm.get("aliases")))),
+                "title": words(p.stem), "aliases": words(" ".join(aliases)),
                 "summary": words(str(fm.get("summary") or "")), "headings": words(" ".join(heads)),
                 "body": words(body)}}
 
@@ -61,6 +66,266 @@ def prior(d) -> float:
 PRIOR_COMPILED, PRIOR_SOURCE, PRIOR_INBOX = 1.5, 0.8, 0.8
 STOP = set("a an the and or of in on to for by is are was with from vs via it its as at be no not only into how why "
            "what when".split())
+
+
+QUESTION = set(words("do did does we our i my me can could should would will please tell about where which who "
+                     "have has had know whether actually after before instead many"))
+
+# A request for background can put a title at either end of a sentence. These
+# terms are disposable only *outside* an intact name, never inside a detail query.
+BACKGROUND = set(words("what tell remind remember know explain describe summarize catch refresh overview "
+                       "summary context background notes information details info refresher recap "
+                       "written wrote documented recorded discussed learned captured saved"))
+FRAMING = BACKGROUND | QUESTION | set(words(
+    "you your us please hey just s a an the of in on to for is are was were it with about regarding any some "
+    "anything everything briefly short quick brief up speed give get show teach need want like memory"))
+
+
+COURTESY = re.compile(r"^\s*(?:(?:hello|hey|hi|please)[\s,.!]+)+|[\s,]+please[.!?]*\s*$", re.I)
+
+
+def subject_query(query, corpus):
+    """Reduce pure requests for background to the longest complete title or alias.
+    Unknown terms, new constraints and comparisons must survive unchanged.
+    """
+    trimmed = COURTESY.sub("", query)
+    if trimmed and trimmed != query:
+        original = words(query)
+        if any(original in doc["names"] for doc in corpus):
+            return query
+        query = trimmed
+    spans = list(WORD.finditer(query))
+    seq = [stem(m[0].lower()) for m in spans]
+    if BACKGROUND.isdisjoint(seq):
+        return query
+    best = 0
+    result = query
+    for doc in corpus:
+        for name in doc["names"]:
+            if seq == name:
+                return query
+            n = len(name)
+            if n <= best or not name or name[0] not in seq:
+                continue
+            for i in range(len(seq) - n + 1):
+                if seq[i:i + n] != name:
+                    continue
+                rest = set(seq[:i] + seq[i + n:])
+                if rest <= FRAMING and rest & BACKGROUND:
+                    best = n
+                    result = query[spans[i].start():spans[i + n - 1].end()]
+    return result
+
+
+# Injected messages are never owner requests for background knowledge.
+PROMPT_MACHINE = re.compile(r"<(agent-message|task-notification|send_user_message_question_reply|skill)\b")
+# Generic requests alone do not identify a page.
+PROMPT_GENERIC = set(words("""see save saved each set up local level request result use used using store stored current add added
+adding create created make made new old get got run running check fix fixed issue error why how what does do done can could should
+would will need want way case also just like more one two first last now then still only all any some same other our your my me we
+you they this that these those there here which who when where after before about into over under without within per hey ok okay
+please let thing work working works change changes changed review staged code help tell give look looking find locate show think know sure right
+wrong problem able time call called calls value values data list type return returns because since while again already even very
+much many really id ids has have had did them stuff latest exact link page file commit committed push pushed
+merge merged pull build built version branch repository repo release test tested pass passed confirm second third option keep continue next"""))
+
+
+def focus_words(seq):
+    """Filter conversational framing for coverage and intent, without changing duplicate detection."""
+    return [w for w in seq if w not in STOP and w not in QUESTION]
+
+
+def phrase_in(seq, name) -> bool:
+    n = len(name)
+    return any(seq[i:i + n] == name for i in range(len(seq) - n + 1))
+
+
+def named_topic(terms, hits):
+    """Separate a named subject from the rest of the question, including for related pages."""
+    focus = focus_words(terms)
+    matches = [(focus_words(name), doc) for _, doc in hits[:3] for name in doc["names"]
+               if name and str(doc["fm"].get("status", "")) not in RETIRED]
+    names = [(name, doc) for name, doc in matches if name and phrase_in(focus, name)]
+    if not names:
+        return None, set()
+    subject, doc = max(names, key=lambda x: len(x[0]))
+    return doc, set(focus) - set(subject)
+
+
+def related_forms(word):
+    """Inflections are context, never an exact match or input to the duplicate gate."""
+    if re.fullmatch(r"[a-z][aeiou][bdgmnprt]", word):
+        return {word + word[-1] + "ed", word + word[-1] + "ing"}
+    if len(word) < 4:
+        return set()
+    forms = {word + "ed", word + "ing", word + word[-1] + "ed", word + word[-1] + "ing"}
+    if word.endswith("e"):
+        forms.update((word + "d", word[:-1] + "ing"))
+    if word.endswith("ie"):  # stem() already removed the plural s
+        forms.add(word[:-2] + "y")
+    elif word.endswith("y"):
+        forms.add(word[:-1] + "ie")
+    for suffix in ("ing", "ed"):
+        if word.endswith(suffix) and len(word) >= len(suffix) + 3:
+            root = word[:-len(suffix)]
+            forms.update((root, root + "e"))
+            if root[-1] == root[-2]:
+                forms.add(root[:-1])
+            if root.endswith("t"):
+                forms.add(root + "ion")
+    return forms
+
+
+def detail_present(doc, detail):
+    if not detail or term_cover(doc, detail)[0]:
+        return True
+    return any(term_cover(doc, related_forms(w))[0] for w in detail)
+
+
+def missing_qualifier(query, vocabulary, *, named=False):
+    """A missing product, format or modifier can change the subject entirely.
+    Require the name in 'export to FORMAT' and the middle word in 'offline <kind> game'.
+    """
+    raw = WORD.findall(query)
+    seq = [stem(x.lower()) for x in raw]
+    focus = set(focus_words(seq))
+    for i, word in enumerate(seq):
+        if word not in focus or word in vocabulary or not related_forms(word).isdisjoint(vocabulary):
+            continue
+        compound = (0 < i < len(seq) - 1 and seq[i - 1] in focus and seq[i + 1] in focus
+                    and seq[i - 1] in vocabulary and seq[i + 1] in vocabulary)
+        # For a named subject, a missing object or format can change the
+        # answer. Preserve partial matches for unknown connective language.
+        if word not in PROMPT_GENERIC:
+            previous = seq[i - 1] if i else ""
+            if previous in ("using", "via", "with", "as", "to"):
+                return True
+            if named and (i == len(seq) - 1 or previous in ("use", "support")
+                          or (previous in ("a", "an", "the") and seq[i + 1] in focus)):
+                return True
+        if raw[i].isupper() or (i and raw[i][0].isupper()) or compound:
+            return True
+    return False
+
+
+def anchored(doc, terms):
+    """Rescue paraphrases only when multiple terms occur together, not across a whole page."""
+    wanted = set(terms)
+    if len(wanted) < 3:
+        return False
+    fields = doc["fields"]
+    title = set(fields["title"] + fields["aliases"])
+    matches = sum(w in title or not related_forms(w).isdisjoint(title) for w in wanted)
+    if matches >= 3 and 2 * matches >= len(wanted):
+        return True
+    head = title.union(fields["summary"], fields["headings"])
+    supported = bool(title & wanted) and 2 * len(head & wanted) >= len(wanted)
+    lines = [str(doc["fm"].get("summary", "")), *doc["body"].splitlines()]
+    for line in lines:
+        if supported or len(line) <= 500:
+            together = len(wanted.intersection(words(line)))
+            if together >= 3 and (supported or 2 * together >= len(wanted)):
+                return True
+    return False
+
+
+OPPOSITES = {"import": "export", "export": "import", "upload": "download", "download": "upload"}
+
+
+def reverse_only(doc, detail):
+    """Finding a format in an export instruction and an unrelated import elsewhere
+    on the page does not establish that the format can be imported.
+    """
+    for action in detail.intersection(OPPOSITES):
+        inverse = OPPOSITES[action]
+        objects = detail - PROMPT_GENERIC - {action, inverse}
+        if not objects or inverse in detail:
+            continue
+        forward, reverse = set(), set()
+        for line in [str(doc["fm"].get("summary", "")), *doc["body"].splitlines()]:
+            if "~~" in line:
+                continue
+            for part in re.split(r"[.;!?]\s+", LINK.sub("", line)):
+                ws = set(words(part))
+                if action in ws or ws.intersection(related_forms(action)):
+                    forward.update(objects & ws)
+                if inverse in ws or ws.intersection(related_forms(inverse)):
+                    reverse.update(objects & ws)
+        if reverse - forward:
+            return True
+    return False
+
+
+def unsupported(query, focus, hits):
+    """A generic follow-up or a missing qualifier cannot support a confident answer.
+    A mention in an unrelated raw source cannot qualify a compiled page.
+    """
+    if PROMPT_MACHINE.match(query.lstrip()):
+        return True
+    query = COURTESY.sub("", query)
+    topic, detail = named_topic(focus, hits)
+    if not topic and len(focus) > 1 and not set(focus) - PROMPT_GENERIC:
+        return True
+    current = [d for _, d in hits if not is_source(d) and str(d["fm"].get("status")) not in RETIRED]
+    if not current:
+        return False
+    raw = WORD.findall(query)
+    seq = [stem(x.lower()) for x in raw]
+    if topic and detail:
+        if reverse_only(topic, detail):
+            return True
+        # Require the subject and an explicit product or format on the same page.
+        qualifiers = {word for i, word in enumerate(seq) if i and raw[i][0].isupper()}
+        if len(seq) >= 3 and seq[-2] in ("to", "as", "with", "via", "using", "on"):
+            qualifiers.add(seq[-1])
+        # A bare modified noun ("the X reports") needs its modifier even
+        # in lower case. A grounded action and object can support a paraphrase.
+        modifiers = {seq[i] for i in range(1, len(seq) - 1)
+                     if seq[i - 1] in ("a", "an", "the") and seq[i] in detail and seq[i + 1] in detail}
+        if modifiers and sum(detail_present(topic, {w}) for w in detail - PROMPT_GENERIC) < 2:
+            qualifiers |= modifiers
+        # A comparison can legitimately name several different pages.
+        named = {word for doc in current[:3] for name in doc["names"]
+                 if name and phrase_in(focus, focus_words(name)) for word in name}
+        important = (qualifiers & detail) - PROMPT_GENERIC - named
+        if important:
+            required = (set(focus) - detail) | important
+            if not any(term_cover(doc, required)[0] == len(required) for doc in current):
+                return True
+    vocab = {word for doc in current for field in doc["fields"].values() for word in field}
+    # Avoid matching a long, generic follow-up on incidental repetition.
+    if not topic and len(focus) >= 4 and len((set(focus) & vocab) - PROMPT_GENERIC) < 2:
+        return True
+    return missing_qualifier(query, vocab, named=bool(topic))
+
+
+def intent(query):
+    """Use document type as a tie-break for requests about a procedure or decision."""
+    if re.search(r"\b(?:how (?:do|can|should|to)|fix|troubleshoot)\b", query, re.I):
+        return "playbook"
+    if re.search(r"\b(?:why|decision|chose|decided)\b", query, re.I):
+        return "decision"
+    if re.search(r"\b(?:caused|incident|failure|failed|outage|crash|postmortem|root cause|went wrong)\b", query, re.I):
+        return "incident"
+    if re.search(r"\b(?:was|were|did|previously|history|historical|20\d\d)\b", query, re.I):
+        # A past failure points to an incident. Recovery on its own can be a product feature.
+        if re.search(r"\b(?:recovery|downtime|broke|regression)\b", query, re.I):
+            return "incident"
+        return "history"
+    if re.match(r"\s*should\b", query, re.I) or (
+            query.rstrip().endswith("?") and re.search(r"\bshould\b", query, re.I)):
+        return "decision"
+    return ""
+
+
+def prefer(doc, purpose, focus):
+    """Bounded prior. A related runbook beats a dated incident for procedural questions."""
+    kind = doc["fm"].get("type")
+    if purpose and purpose == kind:
+        return 1.2
+    if kind in ("incident", "decision") and not purpose and len(focus) > 1:
+        return 0.9
+    return 1.0
 
 
 def link_targets(d) -> set:
@@ -114,7 +379,7 @@ def compiled_into(v: Path, d) -> str:
     return ""
 
 
-def rank(v: Path, query: str, scope="default", corpus=None, *, focus=None):
+def rank(v: Path, query: str, scope="default", corpus=None, *, focus=None, expand=False):
     """BM25 over weighted fields (title and aliases ×3, summary ×2, headings ×1.5, body ×1), scaled by prior().
     A page whose title or an alias is exactly the query comes first. Pages that contain every term come next; if
     none do, pages with some of the terms are returned instead. Briefs pass preprocessed focus words
@@ -142,6 +407,11 @@ def rank(v: Path, query: str, scope="default", corpus=None, *, focus=None):
             scored.append((matched, score * prior(d), d))
     full = [s for s in scored if s[0] == len(terms)]
     pool = full if full and focus is None else scored
+    if full and expand:
+        # Don't discard otherwise complete matches just because a question contains "how" or "the".
+        topic = focus_words(terms)
+        if topic and len(topic) != len(terms):
+            pool = [item for item in scored if term_cover(item[2], topic)[0] == len(topic)]
     pool.sort(key=lambda s: (qwords not in s[2]["names"], s[0] < len(terms), -s[1], s[2]["path"]))
     return terms, [(round(s, 3), d) for _, s, d in pool], not bool(full)
 
@@ -150,13 +420,16 @@ RRF_K, FUSE_DEPTH, INLINE_STALE = 60, 50, 20
 RETIRED = ("superseded", "archived")
 
 
-def fuse(v: Path, query: str, corpus, hits, cfg):
+def fuse(v: Path, query: str, corpus, hits, cfg, vecs=None):
     """Reciprocal rank fusion of the keyword hits with the wiki pages nearest in meaning: each list gives a page
     1/(RRF_K + rank), and a page in both gets both. Ties go to the keyword order. Raises vectors.Unavailable."""
     import vectors
     by_path = {d["path"]: d for d in corpus}
-    vecs, _ = vectors.refresh(v, cfg, corpus, inline=INLINE_STALE)
-    near = sorted(((cos * prior(by_path[p]), p) for cos, p in vectors.nearest(cfg, query, vecs)),
+    if vecs is None:
+        vecs, _ = vectors.refresh(v, cfg, corpus, inline=INLINE_STALE)
+    focus, purpose = focus_words(words(query)), intent(query)
+    near = sorted(((cos * prior(by_path[p]) * prefer(by_path[p], purpose, focus), p)
+                   for cos, p in vectors.nearest(cfg, query, vecs)),
                   key=lambda x: (-x[0], x[1]))[:FUSE_DEPTH]
     keyword = [d["path"] for _, d in hits[:FUSE_DEPTH]]
     score = {}
@@ -168,23 +441,66 @@ def fuse(v: Path, query: str, corpus, hits, cfg):
     return [(round(score[p], 4), by_path[p]) for p in order]
 
 
-def search(v: Path, query: str, scope="default", engine=None):
+def search(v: Path, query: str, scope="default", engine=None, *, corpus=None, vecs=None):
     """What `memex search` shows: (terms, hits, partial, note). The engine is `search.engine` in .memex/vault.json
     unless given. "hybrid" fuses rank() with local embeddings and falls back to rank() alone, saying why in note,
     whenever they can't be used. Superseded and archived pages go below current ones; an exact title or alias
-    still comes first. Recall and the capture duplicate gate keep using rank() directly."""
+    still comes first. Benchmarks can pass a fixed corpus and local vectors for the whole run."""
     cfg = ml.feature("search", v)
-    corpus = list(docs(v, scope))
-    terms, hits, partial = rank(v, query, scope, corpus)
+    corpus = list(docs(v, scope)) if corpus is None else corpus
+    query = subject_query(query, corpus)
+    qwords = words(query)
+    focus, purpose = focus_words(qwords), intent(query)
+    terms, hits, partial = rank(v, query, scope, corpus, expand=True)
+    hits = [(round(score * prefer(doc, purpose, focus), 3), doc) for score, doc in hits]
+    hits.sort(key=lambda h: -h[0])
     note = ""
     if (engine or cfg["engine"]) == "hybrid" and terms and "wiki" in SCOPES[scope]:  # only wiki pages have vectors
         import vectors
         try:
-            hits = fuse(v, query, corpus, hits, cfg)
+            hits = fuse(v, query, corpus, hits, cfg, vecs)
         except vectors.Unavailable as e:
             note = f"hybrid search unavailable ({e}); used keyword search"
-    qwords = words(query)
-    hits.sort(key=lambda h: (qwords not in h[1]["names"], str(h[1]["fm"].get("status") or "") in RETIRED))
+    hits.sort(key=lambda h: (qwords not in h[1]["names"], str(h[1]["fm"].get("status") or "") in RETIRED,
+                            not focus or focus not in h[1]["names"]))
+    if hits and focus:
+        # A full match in passing on a different project should not outrank
+        # the requested page when it also covers every meaningful term.
+        leader = hits[0][1]
+        if not set(focus).intersection(leader["fields"]["title"] + leader["fields"]["aliases"]):
+            topic, detail = named_topic(focus, hits)
+            if (topic and detail and not is_source(topic) and term_cover(topic, focus)[0] == len(focus)
+                    and coherent(topic, focus)):
+                hits.sort(key=lambda hit: hit[1] is not topic)
+    if hits and weak(terms, hits, query):
+        # A weak winner can be a cross-reference with frequent, scattered
+        # mentions. Prefer a corroborated title match already in the top three.
+        leading = hits[0][1]
+        contenders = [] if set(focus).intersection(leading["fields"]["title"]) else hits[1:3]
+        for i, (_, candidate) in enumerate(contenders, 1):
+            if (is_source(candidate) or str(candidate["fm"].get("status")) in RETIRED
+                    or not set(focus).intersection(candidate["fields"]["title"]) or not anchored(candidate, focus)):
+                continue
+            trial = [hits[i], *hits[:i], *hits[i + 1:]]
+            if not weak(terms, trial, query):
+                hits = trial
+                break
+        else:
+            # Without an answer, lead with the named subject and retain the warning.
+            topic, _ = named_topic(terms, hits)
+            if (topic and topic is not leading and not set(focus).intersection(leading["fields"]["title"])
+                    and weak(terms, [(0, topic)], query)):
+                hits.sort(key=lambda hit: hit[1] is not topic)
+    if hits and not partial and "wiki" in SCOPES[scope]:
+        # Full keyword matches can come exclusively from cross-references on
+        # other pages. Keep the explicitly named subject reachable after them.
+        present = {doc["path"] for _, doc in hits}
+        for doc in corpus:
+            if (doc["path"] in present or not doc["path"].startswith("wiki/") or is_source(doc)
+                    or str(doc["fm"].get("status", "")) in RETIRED):
+                continue
+            if any(name and focus_words(name) and phrase_in(qwords, name) for name in doc["names"]):
+                hits.append((0.0, dict(doc, context_only=True)))
     return terms, hits, partial, note
 
 
@@ -194,12 +510,36 @@ def term_cover(d, terms):
     return sum(1 for t in asked if any(t in d["fields"][f] for f in FIELD_WEIGHTS)), len(asked)
 
 
-def weak(terms, hits) -> bool:
-    """True when even the best hit has under half of the query's terms: Memex probably doesn't cover it."""
+def coherent(doc, terms):
+    """An incomplete query needs at least two terms together, not scattered across a long page."""
+    wanted = set(terms)
+    if len(wanted) < 3:
+        return True
+    if any(len(wanted.intersection(name)) >= 2 for name in doc["names"]):
+        return True
+    return any(len(wanted.intersection(words(line))) >= 2
+               for line in [str(doc["fm"].get("summary", "")), *doc["body"].splitlines()])
+
+
+def weak(terms, hits, query="") -> bool:
+    """Warn about thin topical coverage even if the page matches question boilerplate."""
     if not hits:
         return True
-    found, asked = term_cover(hits[0][1], terms)
-    return 2 * found < asked
+    doc = hits[0][1]
+    focus = focus_words(terms)
+    if terms in doc["names"] or (focus and focus in doc["names"]):
+        return False
+    _, detail = named_topic(terms, hits)
+    if not detail_present(doc, detail):
+        return True
+    found, asked = term_cover(doc, focus or terms)
+    if query and unsupported(query, focus, hits):
+        return True
+    if found == asked:
+        return not coherent(doc, focus)
+    if asked <= 2:
+        return 2 * found < asked
+    return (3 * found < 2 * asked and not anchored(doc, focus)) or not coherent(doc, focus)
 
 
 def snippet(body: str, terms) -> str:

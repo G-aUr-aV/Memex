@@ -22,12 +22,14 @@ memex capture --title "Flaky Test Was a Timezone Bug" --domain {{FIRST_DOMAIN}} 
 repo: <name>. Symptom: … Cause: … Fix: … Didn't work: …
 EOF_NOTE
 ```
-- `--domain` is one of: {{DOMAINS}}. `--project` defaults to the current folder's name.
+- `--domain` is one of: {{DOMAINS}}. `--project` defaults to the Git root folder name, or the current folder outside Git.
 - Write 3-20 plain lines with minimal context. Keep code blocks short.
 - Never include secrets, tokens, credentials, personal IDs, other people's personal data or URLs with tokens. The command refuses obvious ones.
 - Put "as of YYYY-MM-DD" on volatile facts (status, branch, version, counts).
 - Capture refuses a title that looks like an existing page or inbox item, and names it: read it, then queue an update if you add something. Add `--new` only when your note really is new knowledge.
-- Captures are compiled into wiki pages at the vault's next inbox run, and are searchable right away.
+- Before finishing, check each settled topic. Would the next session repeat a diagnosis, miss a standing privacy constraint or use a superseded decision? Search for that fact and save only the new detail and how it was verified. A receipt for another topic does not cover it. Skip routine checks, transitory status and duplicates.
+- Run the capture as its own command. Confirm the printed `inbox/…md` receipt. If a result was lost, search `--in inbox` before retrying. A denied write or duplicate warning does not confirm a save. If the inbox is read-only, retry only the capture with approved access. Keep permission and secret checks in force.
+- Captures are searchable immediately and reviewed for compilation by the next inbox run. Session end only records a pointer for possible later harvest.
 
 ## Update and delete
 - **Queue it:** `memex capture --action update|supersede|delete --target "<Page>" --title "…" --why "…"`, with the new facts or the reason on stdin. That covers a wrong fact the owner just corrected, a status that changed, a page that should go. The vault's next inbox run applies it with citations, a Timeline line and history.

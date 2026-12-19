@@ -26,6 +26,10 @@ search ranking, resolve knowledge conflicts or introduce an LLM dependency.
    response usage records; use legacy token-count events only when those records are absent. Never sum
    cumulative token snapshots as independent requests. Redact published lookup excerpts.
 
+## Current transcript coverage
+
+Prefer Codex's completed command events over previews from JavaScript wrappers. Join a yielded code cell by its cell ID and poll a running process by its session ID. An unfinished wrapper, failed shell command or unrelated poll earns no capture credit. Report unresolved dynamic arguments when native events cannot identify one execution. Report access failures and later same-title receipts separately. A successful lookup is evidence of activity. Judging usefulness still requires inspecting the subsequent action. Read `.jsonl.zst` with Python's optional `compression.zstd` module and report missing support.
+
 ## Validation and rollout
 
 - Test fresh install, upgrade without duplicate handlers, preservation of unrelated hooks and exact removal.

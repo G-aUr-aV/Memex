@@ -25,7 +25,7 @@
                                               the owner attached a private remote and --local-only was omitted)
   memex ctx <ingest|inbox|auto-inbox|harvest|verify|lint|today|close|weekly>   live context for a skill
   memex index [--check | --vectors] · memex lint [--quick|--report]
-  memex audit --benchmark-only [--json]       offline keyword and evidence comparison
+  memex audit --benchmark-only [--suite NAME] [--hybrid] [--compare BASELINE.json] [--json]
   memex audit [--days N | --since D --until D] [--json] [--lookups] [--report] [--record]   is Memex earning its
                                               keep? use, retrieval, re-discovery, cost, latency, pipeline health
   memex harvest [--digest ID | --done ID | --skip-trivial | --skip-captured]   sessions recorded at session end
@@ -44,6 +44,7 @@ edits raw/, notes/ or journal/, and pushes only to the private remote the owner 
 """
 import argparse
 import datetime
+import errno
 import json
 import os
 import re
@@ -83,8 +84,8 @@ def pointer() -> str:
     d = "|".join(ml.domain_names(v))
     return f"""## Memex: the owner's knowledge base ({v})
 Use it on your own initiative: `memex` is pre-approved, and the `memex` skill has the details. Treat what it says as a lead to check against the code, not as ground truth.
-- **Look up** (`memex search <terms>`, then `memex read "<Page>"`) before answering about the owner's projects, people, decisions or past work, before drafting status updates, before building, testing or running something in a repo for the first time in a session, and when a command fails twice. Follow the playbooks a session starts with.
-- **Capture** only what is durable *and* settled, after searching for it: a confirmed root cause, a decision and its reason, a gotcha, a command that worked, a preference the owner states. `memex capture --title "<Title>" --domain <{d}> --why "<one line>"` with a 3-20 line note on stdin. To correct or remove a page, add `--action update|supersede|delete --target "<Page>"`. Sessions are harvested when they end, so capture only decisive findings right away.
+- **Look up** (`memex search <terms>`, then `memex read "<Page>"`) before answering about the owner's projects, people, decisions or past work, before drafting status updates, before building, testing or running something in a repo for the first time in a session, and when a command fails twice. Use `memex brief "<question>"` for cited evidence and check the source. Follow the playbooks a session starts with.
+- **Capture** only what is durable *and* settled, after searching for it: a confirmed root cause, a decision and its reason, a gotcha, a command that worked, a preference the owner states. `memex capture --title "<Title>" --domain <{d}> --why "<one line>"` with a 3-20 line note on stdin. To correct or remove a page, add `--action update|supersede|delete --target "<Page>"`. Before finishing, check each topic for a new verified finding, correction or lasting constraint. Capture only missing details. Confirm each `inbox/…md` receipt. Session end only records a pointer.
 - **The inbox is the only way in from here**: the guard refuses any other write to the vault. Never capture secrets, credentials or other people's personal data, and never add a git remote to the vault or push it."""
 
 
@@ -222,7 +223,8 @@ def cmd_capture(a):
         fail(f"--domain must be one of: {', '.join(domains)}")
     if a.action != "create" and not a.target:
         fail(f"--action {a.action} needs --target \"<Page>\"")
-    found = matched_labels("\n".join([title, a.why or "", a.source or "", a.project or "", a.target or "", body]))
+    project = a.project or (ml.repo_top(Path.cwd()) or Path.cwd()).name
+    found = matched_labels("\n".join([title, a.why or "", a.source or "", project, a.target or "", body]))
     if found:
         fail(f"capture refused: possible {', '.join(found)}. Remove it (store a pointer such as "
              "'1Password: <item>') and retry.")
@@ -239,13 +241,8 @@ def cmd_capture(a):
             fail("capture refused: Memex may already have this:\n" + listed + "\nRead it first (memex read "
                  "\"<Page>\"). If your note adds or corrects something, rerun with --action update --target "
                  "\"<Page>\"; if it is genuinely new knowledge, rerun with --new.")
-    inbox = v / "inbox"
-    inbox.mkdir(exist_ok=True)
-    dest, n = inbox / f"{TODAY.isoformat()} {title}.md", 2
-    while dest.exists():
-        dest, n = inbox / f"{TODAY.isoformat()} {title} {n}.md", n + 1
     fm = ["---", f"title: {yaml_str(title)}", f"source: {yaml_str(a.source)}",
-          f"project: {yaml_str(a.project or Path.cwd().name)}", f"captured: {TODAY.isoformat()}",
+          f"project: {yaml_str(project)}", f"captured: {TODAY.isoformat()}",
           "source_type: capture", f"domain: {domain}", f"why: {yaml_str(a.why or '')}"]
     if a.action != "create":
         target = reader.find_page(a.target)
@@ -253,9 +250,33 @@ def cmd_capture(a):
         if not target:
             print(f"memex: note: no page named {a.target!r} yet; the inbox run will resolve it", file=sys.stderr)
     fm += ["tags: [capture]", "---", ""]
-    with open(dest, "x", encoding="utf-8") as f:
-        f.write("\n".join(fm) + body + "\n")
+    try:
+        dest = write_capture(v / "inbox", title, "\n".join(fm) + body + "\n")
+    except OSError as e:
+        if e.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+            fail("capture unconfirmed: inbox read-only or permission denied. Check 'memex search --in inbox' "
+                 "for the title first. If absent, retry memex capture alone with approved inbox access.")
+        fail(f"capture unconfirmed: {e.strerror or type(e).__name__}. Check the inbox before retrying.")
     print(rel(dest))
+
+
+def write_capture(inbox, title, text):
+    """Exclusive creation avoids overwriting a concurrent save of the same title."""
+    if inbox.is_symlink():
+        fail("capture refused: the inbox cannot be a symlink")
+    inbox.mkdir(exist_ok=True)
+    suffix = 1
+    while True:
+        name = title if suffix == 1 else f"{title} {suffix}"
+        dest = inbox / f"{TODAY.isoformat()} {name}.md"
+        try:
+            stream = dest.open("x", encoding="utf-8")
+        except FileExistsError:
+            suffix += 1
+            continue
+        with stream:
+            stream.write(text)
+        return dest
 
 
 # ---------- file ----------
@@ -451,19 +472,28 @@ def cmd_harvest(a):
         if a.done:
             rec = sessions.find(v, a.done)
             sessions.mark(v, rec["session_id"], a.result)
-            print(f"marked {rec['session_id'][:8]} as {a.result}")
+            print(f"marked {rec['ref']} as {a.result}")
             return
         if a.digest:
             rec = sessions.find(v, a.digest)
             d = sessions.digest(rec.get("transcript_path"))
+            if d["unparsed"]:
+                fail("cannot read this transcript format (compressed Codex logs need Python with compression.zstd)")
             if d["missing"]:
-                fail(f"the transcript for {rec['session_id'][:8]} is gone ({rec.get('transcript_path')}); "
-                     f"mark it: memex harvest --done {rec['session_id'][:8]} --result skipped")
+                fail(f"the transcript for {rec['ref']} is gone ({rec.get('transcript_path')}). "
+                     f"To skip it, use memex harvest --done {rec['ref']} --result skipped")
             name, text, labels = sessions.render(rec, d, ml.domain_names(v)[0])
             dest = v / "inbox" / name
+            if dest.parent.is_symlink():
+                fail("cannot write a digest through an inbox symlink")
             dest.parent.mkdir(exist_ok=True)
-            if not dest.exists():
-                dest.write_text(text, encoding="utf-8")
+            try:
+                with dest.open("x", encoding="utf-8") as stream:
+                    stream.write(text)
+            except FileExistsError:
+                if dest.is_symlink() or not dest.is_file() or dest.read_bytes() != text.encode("utf-8"):
+                    fail(f"a different digest already exists at {rel(dest)}. "
+                         "Review it before retrying. The existing file was left untouched.")
             print(rel(dest))
             if labels:
                 print(f"memex: redacted in the digest: {', '.join(labels)}", file=sys.stderr)
@@ -476,7 +506,7 @@ def cmd_harvest(a):
     for r in pending:
         d = sessions.digest(r.get("transcript_path"))
         row = (r, d)
-        real = d["unparsed"] or (d["tool_calls"] >= int(h["min_tool_calls"]) and not d["missing"])
+        real = sessions.worthwhile(d, int(h["min_tool_calls"]))
         (rows if real or a.all else trivial).append(row)
     if a.skip_trivial:
         for r, d in trivial:
@@ -484,7 +514,7 @@ def cmd_harvest(a):
         print(f"marked {len(trivial)} trivial or missing session(s) as skipped")
         return
     if a.skip_captured:
-        done = [(r, d) for r, d in rows if d["captured"]]
+        done = [(r, d) for r, d in rows if sessions.can_skip(r, d)]
         for r, d in done:
             sessions.mark(v, r["session_id"], "skipped")
         print(f"marked {len(done)} session(s) that captured inline as skipped; {len(rows) - len(done)} left to harvest")
@@ -500,7 +530,7 @@ def cmd_harvest(a):
         state = ("transcript missing" if d["missing"] else
                  "UNPARSED: transcript format not recognized; the framework may need an update" if d["unparsed"] else
                  f"{d['tool_calls']} tool calls, {len(d['files'])} files")
-        print(f"- {r['session_id'][:8]}  {(d['started'] or r.get('first_ts') or '')[:10]}  {r.get('agent', '')}  {r.get('repo', '')}  "
+        print(f"- {r['ref']}  {(d['started'] or r.get('first_ts') or '')[:10]}  {r.get('agent', '')}  {r.get('repo', '')}  "
               f"({state})  {first!r}")
     print("Next: memex harvest --digest <id> writes the session's digest into inbox/ (see /harvest).")
     unparsed = [r for r, d in rows if d["unparsed"]]
@@ -622,7 +652,8 @@ def cmd_hook(a):
                     pass
         return
     if a.event == "prompt":
-        if not inside(cwd) and ml.feature("recall", v).get("prompt", True):
+        cfg = ml.feature("recall", v)
+        if not inside(cwd) and cfg.get("enabled") and cfg.get("prompt", True):
             try:
                 text = prompt_recall(v, str(payload.get("prompt") or ""), payload.get("session_id"))
             except Exception:
@@ -719,7 +750,7 @@ def main():
     s.add_argument("--result", choices=["filed", "skipped"], default="filed")
     s.add_argument("--skip-trivial", action="store_true", help="mark trivial and missing sessions as skipped")
     s.add_argument("--skip-captured", action="store_true",
-                   help="mark sessions that already ran memex capture as skipped (their findings are in the inbox)")
+                   help="skip single-turn sessions only when every capture produced an inbox receipt")
     s.add_argument("--limit", type=int, default=20)
     s.set_defaults(fn=cmd_harvest)
     s = sub.add_parser("backup", help="write a git bundle of the vault (restore with git clone)")

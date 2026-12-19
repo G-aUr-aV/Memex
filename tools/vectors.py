@@ -104,10 +104,10 @@ def load(v: Path, model: str) -> dict:
     return data.get("pages") or {} if data.get("model") == model else {}
 
 
-def refresh(v: Path, cfg: dict, docs, inline=None):
+def refresh(v: Path, cfg: dict, docs, inline=None, *, persist=True):
     """({path: vector}, pages embedded now) for the wiki pages in docs, embedding the ones that are new or changed.
     With inline=N (a search), more than N stale pages, or no index at all, raises Unavailable instead: building
-    is `memex index`'s job."""
+    is `memex index`'s job. Benchmarks pass persist=False to avoid rewriting the index."""
     model = str(cfg["model"])
     pages = [d for d in docs if d["path"].startswith("wiki/")]
     if inline is not None and not (v / STORE).exists():
@@ -124,7 +124,7 @@ def refresh(v: Path, cfg: dict, docs, inline=None):
         for p, vec in zip(chunk, embed(cfg, [texts[p] for p in chunk], timeout)):
             stored[p] = {"h": hashes[p], "v": base64.b64encode(vec.tobytes()).decode("ascii")}
     kept = {p: stored[p] for p in texts}
-    if stale or len(kept) != len(stored):
+    if persist and (stale or len(kept) != len(stored)):
         (v / STORE).parent.mkdir(parents=True, exist_ok=True)
         ml.write_atomic(v / STORE, json.dumps({"model": model, "pages": kept}) + "\n")
     out = {}
