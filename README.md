@@ -233,8 +233,8 @@ sequenceDiagram
   - records which session ran where, without a model call and in well under a second;
   - skips vault sessions and the folders listed in `harvest.exclude`.
 - **Recall on each prompt**: the same `UserPromptSubmit` handler in Claude Code and Codex offers up to
-  two relevant compiled pages and suppresses pages already shown in that session; turns the harness
-  starts, such as a subagent's report, get none. Codex requires review
+  two relevant compiled pages and suppresses pages already shown in that session. It can recognize
+  a repository by its full handle or root link. A subagent's report gets no suggestions. Codex requires review
   of new hook definitions in `/hooks`; setup preserves that trust boundary.
 - **Capture while the evidence is available.** Before finishing, the agent checks each settled topic for a decision, correction or lasting constraint. It searches first and adds only the missing detail. A successful `memex capture` prints an inbox path. The default project follows the Git root even from a subfolder.
 - **`/harvest`** reviews the ledger later. Digests keep the initial goal and the most recent turns, with redaction before clipping. Only a single-turn session with receipts for every detected capture qualifies for `--skip-captured`. A resumed thread returns to the queue. IDs expand as needed to distinguish sessions started together.

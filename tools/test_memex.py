@@ -1729,6 +1729,64 @@ class TestSessions(Sandbox):
         cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "recall": {"enabled": False}}))
         self.assertEqual(self.hook("prompt", {"cwd": str(self.tmp), "prompt": "Orchid"}).stdout, "")
 
+    def test_explicit_repo_identity_survives_url_filtering_without_guessing_from_paths(self):
+        page = self.V / "wiki/engineering/projects/Flight Planner.md"
+        page.write_text("---\ntype: project\nstatus: active\nrepo: acme/sky\nsummary: Plan routes.\n---\n")
+        self.addCleanup(page.unlink)
+
+        def hook(q, sid=""):
+            return self.hook("prompt", {"cwd": str(self.tmp), "prompt": q, "session_id": sid}).stdout
+
+        for ref in ("[link](https://github.com/acme/sky)", "https://github.com/ACME/Sky.git/",
+                    "[https://github.com/acme/sky](https://github.com/acme/sky)",
+                    "Create ACME/Sky, then check every test before pushing it for review."):
+            self.assertIn("[[Flight Planner]]", hook(ref), ref)
+        for ref in ("https://example.com/acme/sky", "https://github.com/acme/skyline",
+                    "[https://github.com/acme/sky](https://example.com/other)",
+                    "https://example.com/?next=https://github.com/acme/sky", "/tmp/acme/sky",
+                    "<pasted_content>https://github.com/acme/sky</pasted_content> continue",
+                    "<send_user_message_question_reply>acme/sky</send_user_message_question_reply>"):
+            self.assertNotIn("[[Flight Planner]]", hook(ref), ref)
+        self.assertIn("[[Flight Planner]]", hook("ACME/Sky", "repo-ref"))
+        self.assertNotIn("[[Flight Planner]]", hook("https://github.com/acme/sky", "repo-ref"))
+        # A reference cannot crowd out two explicitly named pages.
+        out = hook("Compare Payments API and Idempotency Keys, following https://github.com/acme/sky")
+        self.assertIn("[[Payments API]]", out)
+        self.assertIn("[[Idempotency Keys]]", out)
+        self.assertNotIn("[[Flight Planner]]", out)
+
+    def test_specific_partial_titles_can_identify_a_decision_in_a_long_sentence(self):
+        path = self.V / "wiki/engineering/decisions/0003 Choose Aurelia storage provider.md"
+        path.write_text("---\ntype: decision\nstatus: accepted\n"
+                        "summary: Adopt the official archive package for nightly storage.\n---\n")
+        self.addCleanup(path.unlink)
+
+        def shown(q):
+            return path.stem in self.hook("prompt", {"cwd": str(self.tmp), "prompt": q}).stdout
+
+        self.assertTrue(shown("Should I use the official Aurelia package or can we make our own one instead?"))
+        self.assertFalse(shown("Should I use the official package or can we make our own one instead?"))
+        self.assertFalse(shown("Use Aurelia as the name for the violet flower on the cover of the new book."))
+
+    def test_complementary_tool_tags_need_a_topic_and_a_wiki_link(self):
+        page = self.V / "wiki/engineering/playbooks/Greenhouse Monitoring.md"
+        page.write_text("---\ntype: playbook\nstatus: active\ntags: [moisture, fern]\n"
+                        "summary: Measure moisture with Fern.\n---\nSee [[Reed Configuration]].\n")
+        self.addCleanup(page.unlink)
+        fern = "[@Fern](plugin://abc)"
+        reed = "[$Reed](/home/test/skills/reed/SKILL.md)"
+
+        def shown(q):
+            return page.stem in self.hook("prompt", {"cwd": str(self.tmp), "prompt": q}).stdout
+
+        work = "Please record moisture for the southern compost beds and plot each week on the chart."
+        self.assertTrue(shown(f"{work} Use {fern} and {reed}."))
+        self.assertFalse(shown(f"Show the missing sensors on the chart with {fern} and {reed}."))
+        self.assertFalse(shown(f"{work} Use {fern} and [@Unrelated](plugin://reed)."))
+        self.assertFalse(shown(f"{work} Use {fern}. <pasted_content>{reed}</pasted_content>"))
+        page.write_text(page.read_text().replace("[[Reed Configuration]]", "Reed Configuration"))
+        self.assertFalse(shown(f"{work} Use {fern} and {reed}."))
+
     def test_tool_links_are_not_requests_for_installation_history(self):
         choice = self.V / "wiki/engineering/decisions/0002 Select Finch upstream tools.md"
         choice.write_text("---\ntype: decision\nstatus: accepted\naliases: [Build Tools]\n"

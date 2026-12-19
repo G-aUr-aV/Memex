@@ -218,21 +218,40 @@ def mark_shown(v: Path, sid: str, pages):
 
 
 PROMPT_NOISE = [re.compile(r"<system-reminder[^>]*>.*?(</system-reminder[^>]*>|$)", re.S),
-                re.compile(r"<pasted_content[^>]*>.*?(</pasted_content>|$)", re.S), re.compile(r"https?://\S+")]
+                re.compile(r"<pasted_content[^>]*>.*?(</pasted_content>|$)", re.S)]
+URL = re.compile(r"https?://\S+", re.I)
 TOOL_TAG = re.compile(r"\[[@$]([^\]\n]+)\]\((?:(?:plugin|app)://[^)\n]+|[^)\n]*/SKILL\.md)\)")
 PROMPT_PATH = re.compile(r"(?:~|/)?(?:[\w.@-]+/){2,}([\w.@-]+/)?([\w.@-]+)")  # keep a path's last two parts
 PROMPT_PACKAGE = re.compile(r"\b(?:com|org|net|io)\.(?:[a-z0-9_]+\.)+")  # com.acme.pay.Foo -> Foo
+REPO_HANDLE = re.compile(r"(?<![\w./:@%=&+-])([\w.-]+/[\w.-]+)(?![\w./-])")
+REPO_URL = re.compile(r"https?://(?:github\.com|gitlab\.com|bitbucket\.org)/([\w.-]+/[\w.-]+)/?", re.I)
+
+
+def repo_mentions(p):
+    """Recognize an explicit owner/repo, including root links. Never index URL
+    fragments, arbitrary paths, pasted text or the hidden target of a tool tag.
+    """
+    if "/" not in p:
+        return set()
+    p = TOOL_TAG.sub(" ", p)
+    # A Markdown link often repeats the URL as its label. Use just the destination.
+    p = re.sub(r"\[[^\]\n]{0,512}\]\((https?://[^\s()]+)\)", r" \1 ", p, flags=re.I)
+    names = set()
+    for url in URL.findall(p):
+        match = REPO_URL.fullmatch(url.rstrip(".,;:!?)>]'\""))
+        if match:
+            names.add(norm_repo(match[1]))
+    names.update(norm_repo(name.rstrip(".")) for name in REPO_HANDLE.findall(URL.sub(" ", p)))
+    return names
 
 
 def keep_word(w: str) -> bool:
     return w not in STOP and w not in PROMPT_GENERIC and len(w) > 1 and not (w.isdigit() and len(w) < 4)
 
 
-def clean_prompt(prompt: str, *, labels=True):
-    """The prompt's words in order, without pasted blocks, URLs, path prefixes and package names."""
-    p = prompt[:12000]
-    for rx in PROMPT_NOISE:
-        p = rx.sub(" ", p)
+def clean_prompt(p: str, *, labels=True):
+    """Keep visible words in order, without URLs, path prefixes and package names."""
+    p = URL.sub(" ", p)
     # Use visible labels for playbooks. Opaque package identifiers are not a second request.
     p = TOOL_TAG.sub(r" \1 " if labels else " ", p)
     p = PROMPT_PATH.sub(lambda m: " ".join(x for x in m.groups() if x), p)
@@ -258,10 +277,32 @@ def named_length(names, seq, ws, proper, explicit):
     return best
 
 
+def linked_tools(doc, labels, prose, anchors, rare):
+    """A pair of explicit tools can identify a workflow even without its name.
+    One must be tagged, the other linked, and the request must supply the topic.
+    """
+    if len(labels) < 2 or doc["fm"].get("type") not in ("project", "system", "playbook"):
+        return False
+    tags = {tuple(words(tag)) for tag in as_list(doc["fm"].get("tags"))}
+    topical = anchors & set(prose) & {w for tag in tags for w in tag}
+    if not topical:
+        return False
+    for primary in labels & tags:
+        if not (set(primary) & rare & anchors) or not (topical - set(primary)):
+            continue
+        others = [name for name in labels - {primary} if set(name) & (rare - anchors)]
+        for link in ml.LINK.finditer(doc["body"]):
+            target = tuple(words(link[2]))
+            if any(target[:len(name)] == name for name in others):
+                return True
+    return False
+
+
 def prompt_pages(v):
     """Precompute once per benchmark. Live hooks read the current vault each time."""
     pages = []
     df = Counter()
+    projects = defaultdict(list)
     for doc in docs(v, "wiki"):
         if is_source(doc) or str(doc["fm"].get("status", "")) in RETIRED:
             continue
@@ -273,39 +314,54 @@ def prompt_pages(v):
         names = [name for name in doc["names"] if name]
         for key in ("repo", "repos") if doc["fm"].get("type") in ("project", "system") else ():
             for repo in as_list(doc["fm"].get(key)):
-                handle = words(norm_repo(repo).split("/")[-1])
+                slug = norm_repo(repo)
+                if "/" in slug:
+                    projects[slug].append(doc)
+                handle = words(slug.split("/")[-1])
                 if len(handle) > 1 and any(w in title for w in handle):
                     names.append(handle)
         singles = [x for x in [doc["title"], str(doc["fm"].get("title") or ""), *as_list(doc["fm"].get("aliases"))]
                    if len(words(x)) == 1]
         pages.append((doc, names, singles, title, head, body))
-    return pages, df
+    return pages, df, projects
 
 
 def prompt_matches(v: Path, prompt: str, skip=(), *, index=None):
     """Prefer names. Short topic queries can also match distinctive, co-located terms.
     Do not let long prompts accumulate points from disconnected facts."""
-    if PROMPT_MACHINE.search(PROMPT_NOISE[0].sub(" ", prompt[:12000])):
+    prompt = prompt[:12000].replace(r"\://", "://")
+    for rx in PROMPT_NOISE:
+        prompt = rx.sub(" ", prompt)
+    if PROMPT_MACHINE.search(prompt):
         return []
+    repos = repo_mentions(prompt)
     cleaned = clean_prompt(prompt)
     seq = words(cleaned)
+    if not repos and not any(keep_word(w) for w in seq):
+        return []
+    pages, df, projects = prompt_pages(v) if index is None else index
+    repos.intersection_update(projects)
+    if repos:
+        # The owner part of a handle occurs on every project in that account.
+        # Match the full name once, never score the pieces as ordinary prose.
+        cleaned = REPO_HANDLE.sub(lambda m: " " if norm_repo(m[1].rstrip(".")) in repos else m[0], cleaned)
+        seq = words(cleaned)
     ws = {w for w in seq if keep_word(w)}
     tokens = set(WORD.findall(cleaned))
     explicit = len(focus_words(seq)) == 1 or bool(PROJECT_CUE.search(cleaned))
     technical = bool(TECHNICAL_CUE.search(cleaned))
     indefinite = {b for a, b in zip(seq, seq[1:]) if a in ("a", "an")}
-    if not ws:
+    if not ws and not repos:
         return []
-    pages, df = prompt_pages(v) if index is None else index
     n = len(pages)
     unknown = missing_qualifier(cleaned, df)
     rare = {w for w in ws if df[w] <= max(2, n // 10)}
     weight = {w: math.log((n + 1) / (df[w] + 1)) for w in ws}
     found = []
     purpose = intent(cleaned)
-    plain = None
-    if TOOL_TAG.search(prompt, 0, 12000) and purpose not in ("decision", "incident", "history"):
-        plain = words(clean_prompt(prompt, labels=False))
+    labels = {tuple(words(label)) for label in TOOL_TAG.findall(prompt)}
+    plain = words(clean_prompt(prompt, labels=False)) if labels else []
+    tool_use = labels and purpose not in ("decision", "incident", "history")
     for doc, names, singles, title, head, body in pages:
         if doc["title"] in skip:
             continue
@@ -320,20 +376,21 @@ def prompt_matches(v: Path, prompt: str, skip=(), *, index=None):
                 if name in ws - indefinite and (technical or (len(seq) == 2 and seq[0] == name and hit - title)):
                     proper.add(name)
         named = named_length(names, seq, ws, proper, explicit)
-        if plain is not None and doc["fm"].get("type") in ("decision", "incident"):
+        if tool_use and doc["fm"].get("type") in ("decision", "incident"):
             if not (title & ws & set(plain)):
                 continue
             named = named_length(names, plain, ws, proper, explicit)
-        if not named:
+        if not named and not linked_tools(doc, labels, plain, anchored_words, rare):
             # In long prose, a partial name needs a unique title term corroborated by
             # several distinctive words in the summary or headings, not scattered body hits.
-            specific = (len(title & ws) >= 2 and any(df[w] == 1 for w in title & ws)
-                        and len(anchored_words & rare) >= 3 and 3 * len(anchored_words) >= len(ws))
+            specific = (any(df[w] == 1 for w in title & ws) and 3 * len(anchored_words) >= len(ws)
+                        and len(anchored_words) >= 3 and len(anchored_words & rare) >= 2
+                        and (len(ws) <= 10 or (len(title & ws) >= 2 and len(anchored_words & rare) >= 3)))
             if (len(ws) > 10 and not specific) or len(hit) < 2 or (unknown and len(anchored_words) < 3):
                 continue
             if not specific and 3 * len(hit) < 2 * len(ws) and not anchored(doc, ws):
                 continue
-            if len(seq) > 15 and (len(title & hit) < 2 or len(hit & rare) < 2):
+            if not specific and len(seq) > 15 and (len(title & hit) < 2 or len(hit & rare) < 2):
                 continue
             if not (hit & rare) and len(anchored_words) < 2:
                 continue
@@ -353,7 +410,14 @@ def prompt_matches(v: Path, prompt: str, skip=(), *, index=None):
         return [d for _, _, d in found if seq in d["names"]]
     if len(found) > 1 and not found[1][0] and found[1][1] < 0.6 * found[0][1]:
         found = found[:1]
-    return [doc for _, _, doc in found]
+    # Repository links often serve as examples. Fill unused slots without
+    # displacing a project or workflow named directly in the request.
+    ranked = [doc for _, _, doc in found]
+    for repo in sorted(repos):
+        for doc in projects[repo]:
+            if doc["title"] not in skip and doc not in ranked:
+                ranked.append(doc)
+    return ranked
 
 
 def prompt_recall(v: Path, prompt: str, sid: str) -> str:
