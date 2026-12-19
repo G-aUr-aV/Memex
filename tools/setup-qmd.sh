@@ -25,6 +25,6 @@ claude mcp add --scope user qmd -- "$NODE" "$QMD" mcp || true
 
 cat <<EOF
 qmd is ready. Next steps:
-  1. In .memex/local.md (this vault) or the framework's schema/AGENTS.md.tmpl (every vault), under "Retrieval order", add:  qmd query \$'lex: <keywords>\nvec: <paraphrase>' -c $SLUG-wiki -n 10
+  1. In .memex/local.md (this vault) or the framework's schema/AGENTS.md.tmpl (every vault), under "Find and verify", add:  qmd query \$'lex: <keywords>\nvec: <paraphrase>' -c $SLUG-wiki -n 10
   2. Keep the index fresh: add an async Stop hook running \`qmd update && qmd embed\` (see the qmd README).
 EOF

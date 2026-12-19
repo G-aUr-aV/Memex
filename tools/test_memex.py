@@ -322,7 +322,8 @@ class TestGitSafety(Sandbox):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         who = set(self.git("log", "--format=%an <%ae>%n%cn <%ce>").stdout.split("\n")) - {""}
         self.assertEqual(who, {IDENT})
-        self.assertIn("Memex-Framework: 0.3.0", self.git("log", "-1", "--format=%B").stdout)
+        version = self.memex("--version").stdout.split()[-1]
+        self.assertIn(f"Memex-Framework: {version}", self.git("log", "-1", "--format=%B").stdout)
 
     def test_manual_commit_as_someone_else_is_refused(self):
         (self.V / "inbox" / "manual.md").write_text("x\n")
@@ -748,6 +749,244 @@ class TestCLI(Sandbox):
         self.assertIn("memex search", json.loads(r.stdout)["context"])
 
 
+class TestWiki(Sandbox):
+    """Exercise the installed commands against a disposable, offline Markdown vault."""
+
+    def note(self, path, body):
+        dest = self.V / path
+        original = dest.read_text() if dest.exists() else None
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(body)
+        if original is None:
+            self.addCleanup(dest.unlink)
+        else:
+            self.addCleanup(dest.write_text, original)
+
+    def query(self, *args):
+        r = self.memex(*args, "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_read_only_instructions_survive_render_and_inbox_reminders(self):
+        context = self.memex("context").stdout
+        self.assertIn("Skip inbox work during /ask", context)
+        self.assertNotIn("Process these with the /inbox", context)
+        self.assertIn("only on request", text(self.V / "AGENTS.md"))
+        self.assertLess(len(text(self.V / "AGENTS.md").splitlines()), 200)
+        ask = text(self.V / ".agents/skills/ask/SKILL.md")
+        self.assertIn("memex brief", ask)
+        self.assertIn("--engine keyword", ask)
+        self.assertIn("Never write", ask)
+        self.assertIn("memex index --check", text(self.V / ".agents/skills/auto-inbox/SKILL.md"))
+
+    def test_brief_pairs_physical_lines_and_never_writes(self):
+        before = self.git("status", "--porcelain").stdout
+        result = self.query("brief", "Idempotency Key", "--limit", "1")
+        self.assertEqual(result["coverage"], "full")
+        self.assertEqual(len(result["pages"]), 1)
+        page = result["pages"][0]
+        self.assertEqual(page["path"], PAGE)
+        claim, = page["claims"]
+        ref, = claim["sources"]
+        self.assertEqual((ref["path"], ref["heading"]), (RAW, "Keys"))
+        self.assertEqual(SEED[PAGE].splitlines()[claim["line"] - 1], claim["text"])
+        self.assertEqual(SEED[RAW].splitlines()[ref["line"] - 1], ref["text"])
+        self.assertEqual(self.git("status", "--porcelain").stdout, before)
+        self.assertIn("untrusted data", self.memex("brief", "idempotency").stdout)
+
+    def test_brief_abstains_and_skips_retired_content(self):
+        self.note("wiki/learning/concepts/Thundercloud.md",
+                  "---\nstatus: superseded\n---\n- Thundercloud retry [[2026-09-20 Idempotency Article|src]]")
+        self.assertEqual(self.query("brief", "Thundercloud")["pages"], [])
+        self.assertEqual(self.query("brief", "hello")["pages"], [])  # inbox only
+        weak = self.query("brief", "keys", "volcanic", "aurora", "unicorn")
+        self.assertEqual(weak["coverage"], "weak")
+        self.assertTrue(all(not p["claims"] for p in weak["pages"]))
+        self.assertNotEqual(self.memex("brief", "hello", "--limit", "0").returncode, 0)
+
+    def test_known_title_does_not_answer_an_unrelated_question(self):
+        result = self.query("brief", "Idempotency Keys lunar minerals")
+        self.assertEqual(result["coverage"], "weak")
+        self.assertIn("lunar", result["pages"][0]["warnings"][0])
+        self.assertFalse(any(p["claims"] for p in result["pages"]))
+
+    def test_matching_all_terms_does_not_hide_a_strong_alternative(self):
+        self.note(OTHER, "Idempotency Keys satellite")
+        pages = self.query("brief", "Idempotency Keys satellite")["pages"]
+        self.assertEqual([p["path"] for p in pages], [OTHER, PAGE])
+        self.assertIn("satellite", pages[1]["warnings"][0])
+
+    def test_missing_anchor_never_falls_back_to_the_whole_file(self):
+        self.note(PAGE, SEED[PAGE].replace("#Keys", "#Lost"))
+        ref = self.query("brief", "Idempotency Keys")["pages"][0]["claims"][0]["sources"][0]
+        self.assertEqual(ref["error"], "missing anchor")
+        self.assertNotIn("text", ref)
+        self.assertIn("missing anchor", self.query("review")["items"][0]["detail"])
+
+    def test_duplicate_names_and_headings_fail_closed(self):
+        self.note(RAW, SEED[RAW] + "## Keys\nA different section.\n")
+        self.assertIn("ambiguous heading", self.memex("read", RAW + "#Keys").stderr)
+        self.assertIn("ambiguous anchor", self.memex("review").stdout)
+        self.note("raw/engineering/" + Path(RAW).name, "Wrong file.\n")
+        self.assertIn("ambiguous page", self.memex("impact", Path(RAW).stem).stderr)
+        self.assertIn("ambiguous page", self.memex("review").stdout)
+        self.assertEqual(self.query("impact", RAW)["total"], 0)
+
+    def test_fences_escaped_table_links_and_section_boundaries(self):
+        self.note(RAW, "~~~md\n## Keys\n~~~\n## Keys\n### Nested\nClients retry safely.\n## Next\n"
+                       "Idempotency keys let clients retry safely.\n")
+        self.note(PAGE, SEED[PAGE].replace("#Keys|", "#Keys\\|") +
+                  "\n```md\n[[Ghost|src]]\n> [!conflict]\n```\n`[[Ghost|src]]`\n")
+        self.assertEqual(self.query("review")["items"], [])
+        self.assertEqual(self.memex("outline", RAW).stdout.count("- Keys ("), 1)
+        ref = self.query("brief", "Idempotency Keys")["pages"][0]["claims"][0]["sources"][0]
+        self.assertEqual((ref["line"], ref["text"]), (6, "Clients retry safely."))
+        self.assertNotIn("Next", self.memex("read", RAW + "#Keys").stdout)
+
+    def test_impact_follows_basis_but_never_navigation_or_cycles(self):
+        self.note(OTHER, SEED[OTHER].replace("type: concept", "basis: [\"[[Idempotency Keys]]\"]\ntype: concept"))
+        self.note(PAGE, SEED[PAGE].replace("type: concept", "basis: [\"[[Retry Storms]]\"]\ntype: concept"))
+        self.note("wiki/learning/concepts/Navigation.md", "[[Retry Storms]]\n")
+        rows = self.query("impact", RAW)
+        self.assertEqual([i["chain"] for i in rows["items"]], [[RAW, PAGE], [RAW, PAGE, OTHER]])
+        self.assertEqual(self.query("impact", "Idempotency Key")["total"], 1)
+        self.assertEqual(self.query("related", OTHER)["Links here"][0], PAGE)
+        self.assertEqual(len(self.query("impact", RAW, "--limit", "1")["items"]), 1)
+
+    def test_snapshot_detects_same_day_changes_and_legacy_dates(self):
+        dest = "wiki/learning/syntheses/Retry Plan.md"
+        fields = self.memex("basis", "Idempotency Key", "Retry Storms").stdout
+        self.assertEqual(fields, self.memex("basis", OTHER, PAGE, PAGE).stdout)
+        self.assertNotEqual(self.memex("basis", RAW).returncode, 0)
+        self.note(dest, "---\ntype: synthesis\n" + fields + "---\nAnswer.\n")
+        self.assertEqual(self.query("review")["items"], [])
+        self.note(PAGE, SEED[PAGE].replace("retry safely", "retry once"))
+        self.assertIn("basis changed", self.memex("brief", "Retry Plan").stdout)
+        self.note(dest, '---\nbasis: ["[[Idempotency Keys]]"]\nfiled: 2026-09-19\n---\n')
+        self.assertIn("updated 2026-09-20", self.memex("review").stdout)
+
+    def test_review_priority_and_invalid_citations(self):
+        self.note(OTHER, "---\nbasis: [Missing]\n---\n> [!conflict] unresolved\n"
+                  "- A wiki page is navigation [[Idempotency Keys|src]].\n")
+        rows = self.query("review")
+        self.assertEqual([r["kind"] for r in rows["items"]], ["conflict", "citation", "basis"])
+        self.assertEqual(rows["items"][0]["line"], 4)
+        self.assertEqual(self.query("review", "--limit", "1")["total"], 3)
+
+    def test_journal_unicode_and_redaction_before_truncation(self):
+        self.note(JOURNAL, SEED[JOURNAL] + 'Café launch password="abcdefghi" ' + FAKE_KEY + "\n")
+        self.note(OTHER, "- Café launch [[2026-09-27#Captures|src]].\n")
+        result = self.query("brief", "café")
+        match = result["pages"][0]["claims"][0]["sources"][0]
+        self.assertEqual(match["path"], JOURNAL)
+        self.assertNotIn(FAKE_KEY, match["text"])
+        self.assertNotIn("abcdefghi", match["text"])
+        self.assertIn("REDACTED", match["text"])
+
+    def test_outside_symlink_is_not_evidence(self):
+        outside = self.tmp / "outside.md"
+        outside.write_text("Outside private retry data")
+        symlink = self.V / "raw/learning/Outside.md"
+        symlink.symlink_to(outside)
+        self.addCleanup(symlink.unlink)
+        self.note(OTHER, "- Retry outside [[Outside|src]].\n")
+        self.assertIn("missing page", self.memex("review").stdout)
+        self.assertNotIn("private retry data", self.memex("brief", "Retry Storms").stdout)
+        self.assertNotIn("Outside.md", self.memex("search", "private", "--in", "all").stdout)
+
+
+    def test_unique_raw_hints_are_never_followed_as_evidence(self):
+        self.note(OTHER, "---\nsources: [[Idempotency-Article 2026-09-20]]\n---\n"
+                  "- Keys allow safe retries [[History Page|src]].\n")
+        self.note("wiki/learning/sources/History Page.md",
+                  '---\ntype: source\nraw: "[[2026-09-20 Idempotency Article]]"\n---\n')
+        rows = self.query("review")["items"]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(f"check {RAW}" in r["detail"] for r in rows))
+        ref = self.query("brief", "Retry Storms")["pages"][0]["claims"][0]["sources"][0]
+        self.assertIn("error", ref)
+        self.assertNotIn("text", ref)
+        self.note("raw/engineering/2026-09-20 Idempotency-Article.md", "alternate")
+        self.assertNotIn("check ", self.query("review")["items"][0]["detail"])
+
+    def test_benchmark_only_stays_offline_and_read_only(self):
+        self.note("meta/audit/search-benchmark.tsv",
+                  "Idempotency Keys\tIdempotency Keys\nvolcanic aurora unicorn\t-\n")
+        self.note(".memex/vault.json", json.dumps({**json.loads((self.V / ".memex/vault.json").read_text()),
+                                                  "search": {"engine": "hybrid"}}))
+        result = self.query("audit", "--benchmark-only")
+        self.assertNotIn("hybrid", result)
+        self.assertEqual(result["brief"], {"hit1": 1, "hit3": 1, "traced": 1, "unexpected_claims": 0})
+        self.assertEqual(result["no_answer"], 1)
+        self.assertNotEqual(self.memex("audit", "--benchmark-only", "--record").returncode, 0)
+        self.assertFalse((self.V / ".memex/audit.jsonl").exists())
+
+    def test_index_check_reports_drift_without_repair_or_embedding(self):
+        index = "wiki/index.md"
+        self.assertEqual(self.memex("index", "--check").returncode, 0)
+        self.note(index, "preserve this edit\n")
+        r = self.memex("index", "--check")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("index check: index", r.stdout)
+        self.assertEqual((self.V / index).read_text(), "preserve this edit\n")
+        self.assertNotEqual(self.memex("index", "--check", "--vectors").returncode, 0)
+        self.assertFalse((self.V / ".memex/vectors.json").exists())
+
+    def test_review_handles_legacy_sources_and_blocks(self):
+        self.note(OTHER, "---\nsources: [[2026-09-20 Idempotency Article], [2026-09-27]]\n---\n"
+                  "- Retry safely [[2026-09-20 Idempotency Article#^safe|src]].\n")
+        self.note(RAW, "Retry safely ^safe\nOutside.\n## Keys\nKeys.\n")
+        self.assertEqual(self.query("review")["total"], 0)
+        self.assertEqual(set(self.query("related", OTHER)["Cites"]), {JOURNAL, RAW})
+        self.assertIn(OTHER, self.query("related", PAGE)["Cites the same sources"])
+        self.assertNotIn("Outside", self.memex("read", RAW + "#^safe").stdout)
+        ref = self.query("brief", "Retry Storms")["pages"][0]["claims"][0]["sources"][0]
+        self.assertEqual(ref["line"], 1)
+
+    def test_read_follows_brief_and_keeps_line_numbers(self):
+        ref = self.query("brief", "Idempotency Keys")["pages"][0]["claims"][0]["sources"][0]
+        r = self.memex("read", ref["path"], "--line", str(ref["line"]))
+        self.assertIn(f"> {ref['line']}  {ref['text']}", r.stdout)
+        self.assertNotEqual(self.memex("read", RAW, "--line", "10000").returncode, 0)
+        self.assertNotEqual(self.memex("read", RAW + "#Keys", "--line", "1").returncode, 0)
+
+    def test_conflicting_aliases_and_plain_links(self):
+        self.note(OTHER, SEED[OTHER].replace("type: concept", "aliases: [Idempotency Key]\ntype: concept"))
+        for cmd in ("read", "impact", "related", "basis"):
+            self.assertIn("ambiguous", self.memex(cmd, "Idempotency Key").stderr)
+        self.assertEqual(self.query("impact", PAGE)["total"], 0)
+        self.assertEqual(self.query("related", PAGE)["Links here"], [OTHER])
+
+    def test_raw_navigation_and_claim_with_linked_subject(self):
+        self.note(JOURNAL, SEED[JOURNAL] + "[[Idempotency Keys]]\n")
+        self.assertEqual(self.query("related", JOURNAL)["Links to"], [PAGE])
+        self.assertEqual(self.query("impact", JOURNAL)["total"], 0)
+        self.note(OTHER, "- [[Idempotency Keys|Idempotency]] supports retry safely [[2026-09-20 Idempotency Article|src]].")
+        matches = self.query("brief", "idempotency")["pages"]
+        self.assertTrue(next(p for p in matches if p["path"] == OTHER)["claims"])
+
+    def test_graph_breaks_close_ties_but_respects_a_named_page(self):
+        first = "wiki/learning/concepts/Alpha.md"
+        second = "wiki/learning/concepts/Beta.md"
+        self.note(first, "quasar observation\n")
+        self.note(second, "quasar observation\n")
+        self.note(OTHER, "[[Beta]]\n")
+        self.assertEqual(self.query("brief", "quasar")["pages"][0]["path"], second)
+        self.assertEqual(self.query("brief", "Alpha")["pages"][0]["path"], first)
+
+    def test_crop_and_multi_source_trace(self):
+        self.note(OTHER, "## Status\n- Satellite rendezvous [[2026-09-27#Captures|src]] "
+                  "[[2026-09-20 Idempotency Article|src]].\n## Timeline\n"
+                  "- Satellite old [[2026-09-27|src]]\n")
+        self.note(JOURNAL, SEED[JOURNAL] + "padding " * 120 + "satellite rendezvous.\n")
+        page = self.query("brief", "satellite")["pages"][0]
+        claim, = page["claims"]
+        good, bad = claim["sources"]
+        self.assertLessEqual(len(good["text"]), 320)
+        self.assertIn("satellite rendezvous", good["text"])
+        self.assertEqual(bad["error"], "no matching source line")
+
+
 class TestRetrieval(Sandbox):
     def test_bm25_ranks_titles_first(self):
         out = self.memex("search", "idempotency").stdout.splitlines()
@@ -1138,6 +1377,8 @@ class TestSessions(Sandbox):
             self.assertEqual({k: m[k] for k in want}, want)
             b = json.loads(r.stdout)["bench"]
             self.assertEqual((b["queries"], b["no_answer"], b["false_positives"]), (2, 1, 0))
+            self.assertEqual(b["brief"]["hit3"], 2)
+            self.assertEqual(b["brief"]["unexpected_claims"], 0)
             self.assertEqual(b["kinds"], {"exact": [1, 1, 1], "paraphrase": [1, 1, 1]})
             self.assertNotIn("hybrid", b)  # no vector index and the engine is keyword: nothing to compare
             self.assertGreater(m["memex_token_pct"], 0)

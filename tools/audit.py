@@ -34,7 +34,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import memexlib as ml  # noqa: E402
-import memex as mx  # noqa: E402
+import retrieval
+import recall  # noqa: E402
 import audit_codex  # noqa: E402
 from secretscan import redact  # noqa: E402
 
@@ -221,7 +222,7 @@ def measure(sessions, v: Path) -> dict:
         if not s["subagent"]:
             main.setdefault(session_key(s), []).append(s)
     calls = [(s, t) for s in work for t in s["tools_unique"] if t["memex"]]
-    looked = {sid for sid, ss in main.items() if any(set(operations(t)) & {"search", "read"} for s in ss for t in s["tools"])}
+    looked = {sid for sid, ss in main.items() if any(set(operations(t)) & {"search", "read", "brief"} for s in ss for t in s["tools"])}
     captured = {sid for sid, ss in main.items() if any("capture" in operations(t) for s in ss for t in s["tools"])}
     caps = [(s, t) for s, t in calls if "capture" in operations(t)]
     refused = [x for x in caps if "capture refused: Memex may already have this" in x[1]["text"]]
@@ -266,7 +267,7 @@ def measure(sessions, v: Path) -> dict:
         if re.search(r"--action\s+(update|supersede|delete)", t["cmd"]):
             continue
         title = title_of(t["cmd"])
-        words = mx.content_words(title)
+        words = retrieval.content_words(title)
         hit = next((e for e in earlier if e[1] != session_key(s) and words and len(words & e[0]) / len(words) >= 0.6), None)
         if hit:
             recaptured += 1
@@ -304,6 +305,7 @@ def measure(sessions, v: Path) -> dict:
         "capture_only_sessions": len(captured - looked),
         "captures": capture_count,
         "gate_refusals": sum(t["text"].count("capture refused: Memex may already have this") for _, t in refused),
+        "briefs": sum(operations(t).count("brief") for _, t in calls),
         "searches": len(searches), "queries": queries, "reads": read_count,
         "captures_per_read": round(capture_count / read_count, 1) if read_count else None,
         "zero_hit_pct": pct(zero, queries), "partial_only_pct": pct(partial, queries),
@@ -395,13 +397,13 @@ def bench_engine(v: Path, rows, engine: str):
     misses, kinds, took = [], {}, []
     for query, want, kind in rows:
         start = time.perf_counter()
-        terms, hits, _, fallback = mx.search(v, query, "default", engine)
-        hits, _ = mx.fold_covered(hits)
+        terms, hits, _, fallback = retrieval.search(v, query, "default", engine)
+        hits, _ = retrieval.fold_covered(hits)
         took.append(time.perf_counter() - start)
         if fallback:
             return {"unavailable": fallback}
         if want == "-":
-            false_pos += not mx.weak(terms, hits)
+            false_pos += not retrieval.weak(terms, hits)
             continue
         titles = [d["title"] for _, d in hits]
         r = titles.index(want) + 1 if want in titles else None
@@ -412,21 +414,42 @@ def bench_engine(v: Path, rows, engine: str):
         hit1 += r == 1
         hit3 += bool(r and r <= 3)
         if not (r and r <= 3):
-            misses.append(f"{query!r} → {want} (rank {r or '-'})")
+            misses.append(clean(f"{query!r} → {want} (rank {r or '-'})"))
     took.sort()
     return {"queries": sum(w != "-" for _, w, _ in rows), "hit1": hit1, "hit3": hit3, "misses": misses,
             "kinds": kinds, "no_answer": sum(w == "-" for _, w, _ in rows), "false_positives": false_pos,
             "median_ms": round(statistics.median(took) * 1000), "p95_ms": round(took[int(0.95 * (len(took) - 1))] * 1000)}
 
 
-def bench(v: Path):
+def bench_brief(v, rows):
+    """Count traceable candidate passages separately from semantic support."""
+    from brief import brief
+    from knowledge import Wiki
+    wiki = Wiki(v)
+    hit1 = hit3 = traced = unexpected = 0
+    for query, want, _ in rows:
+        pages = brief(wiki, query, 3)["pages"]
+        if want == "-":
+            unexpected += any(p["claims"] for p in pages)
+            continue
+        for i, page in enumerate(pages):
+            if Path(page["path"]).stem == want:
+                hit1 += i == 0
+                hit3 += 1
+                traced += any("line" in ref for c in page["claims"] for ref in c["sources"])
+                break
+    return {"hit1": hit1, "hit3": hit3, "traced": traced, "unexpected_claims": unexpected}
+
+
+def bench(v: Path, offline=False):
     """Keyword search over the vault's benchmark, and hybrid search over the same queries on the same vault when
     it is switched on or a vector index exists."""
     rows = bench_rows(v)
     if not rows:
         return None
     b = bench_engine(v, rows, "keyword")
-    if ml.feature("search", v)["engine"] == "hybrid" or (v / ".memex" / "vectors.json").exists():
+    b["brief"] = bench_brief(v, rows)
+    if not offline and (ml.feature("search", v)["engine"] == "hybrid" or (v / ".memex" / "vectors.json").exists()):
         b["hybrid"] = bench_engine(v, rows, "hybrid")
     return b
 
@@ -442,7 +465,7 @@ def health(v: Path) -> dict:
             systems += 1
             verified += bool(fm.get("verified_on"))
     inbox = [p for p in (v / "inbox").glob("*") if p.is_file() and not p.name.startswith(".")]
-    stall = mx.inbox_stall(v)
+    stall = recall.inbox_stall(v)
     hot = ml.git(v, "log", "-1", "--format=%cs", "--", "wiki/hot.md").stdout.strip()
     try:
         import vault as vaultmod
@@ -451,7 +474,7 @@ def health(v: Path) -> dict:
         backup = None
     return {"pages": len(pages), "unreviewed": unreviewed, "open_conflicts": conflicts,
             "system_pages": systems, "system_pages_verified": verified, "inbox": len(inbox),
-            "inbox_stalled_since": f"{stall[1]:%Y-%m-%d}" if stall else None, "half_filed_raw": len(mx.half_filed(v)),
+            "inbox_stalled_since": f"{stall[1]:%Y-%m-%d}" if stall else None, "half_filed_raw": len(ml.half_filed(v)),
             "hot_md_rewritten": hot or None, "backup_age_days": backup,
             "last_commit": ml.git(v, "log", "-1", "--format=%cs").stdout.strip() or None}
 
@@ -466,6 +489,34 @@ def previous(v: Path, window: str):
             pass
     rows = [r for r in rows if r.get("window") != window and r.get("schema_version") == 2]
     return rows[-1] if rows else None
+
+
+def benchmark_lines(b, trend=lambda key: ""):
+    out = []
+
+    def bench_line(e):
+        kinds = "; ".join(f"{k} {h1}/{h3}/{n}" for k, (h1, h3, n) in sorted(e["kinds"].items()))
+        return ((f"; by kind (top 1/top 3/queries): {kinds}" if len(e["kinds"]) > 1 else "")
+                + (f"; no-answer queries answered without a warning: {e['false_positives']}/{e['no_answer']}"
+                   if e["no_answer"] else "")
+                + f"; median {e['median_ms']} ms, p95 {e['p95_ms']} ms"
+                + (f"; misses: {'; '.join(e['misses'][:5])}" if e["misses"] else ""))
+    if b:
+        out.append(f"- Search benchmark: hit@1 {b['hit1']}/{b['queries']}{trend('bench_hit1')}, hit@3 "
+                   f"{b['hit3']}/{b['queries']}{trend('bench_hit3')}" + bench_line(b))
+        br = b["brief"]
+        out.append(f"- Briefs: hit@1 {br['hit1']}/{b['queries']}, hit@3 {br['hit3']}/{b['queries']}, "
+                   f"expected page with a candidate source line {br['traced']}/{b['queries']} "
+                   "(support requires human review)"
+                   + (f", unexpected claims on {br['unexpected_claims']}/{b['no_answer']} no-answer queries"
+                      if b["no_answer"] else ""))
+        hy = b.get("hybrid")
+        if hy and hy.get("unavailable"):
+            out.append(f"- Hybrid search, same queries: not run ({hy['unavailable']})")
+        elif hy:
+            out.append(f"- Hybrid search, same queries: hit@1 {hy['hit1']}/{hy['queries']}, hit@3 "
+                       f"{hy['hit3']}/{hy['queries']}" + bench_line(hy))
+    return out
 
 
 def render(r: dict) -> str:
@@ -487,7 +538,7 @@ def render(r: dict) -> str:
            f"- Captures written: {m['captures']}{trend('captures')}; refused by the duplicate gate: "
            f"{m['gate_refusals']}; full page reads: {m['reads']}; captures per read: {val(m['captures_per_read'])}"
            f"{trend('captures_per_read')}",
-           "", "## Retrieval",
+           "", "## Retrieval", f"- Evidence briefs requested: {m['briefs']}",
            f"- Search queries: {m['queries']}; no hits: {val(m['zero_hit_pct'], '%')}{trend('zero_hit_pct', '%')}; "
            f"only partial matches: {val(m['partial_only_pct'], '%')}{trend('partial_only_pct', '%')}; sessions that "
            f"read a page after searching: {m['search_then_read_sessions']}",
@@ -499,22 +550,7 @@ def render(r: dict) -> str:
     if m.get("recall_unopened"):
         out.append("- Shown at session start or on a prompt, never opened: "
                    + ", ".join(f"[[{p}]] ({n} sessions)" for p, n in m["recall_unopened"]))
-    def bench_line(e):
-        kinds = "; ".join(f"{k} {h1}/{h3}/{n}" for k, (h1, h3, n) in sorted(e["kinds"].items()))
-        return ((f"; by kind (top 1/top 3/queries): {kinds}" if len(e["kinds"]) > 1 else "")
-                + (f"; no-answer queries answered without a warning: {e['false_positives']}/{e['no_answer']}"
-                   if e["no_answer"] else "")
-                + f"; median {e['median_ms']} ms, p95 {e['p95_ms']} ms"
-                + (f"; misses: {'; '.join(e['misses'][:5])}" if e["misses"] else ""))
-    if b:
-        out.append(f"- Search benchmark: hit@1 {b['hit1']}/{b['queries']}{trend('bench_hit1')}, hit@3 "
-                   f"{b['hit3']}/{b['queries']}{trend('bench_hit3')}" + bench_line(b))
-        hy = b.get("hybrid")
-        if hy and hy.get("unavailable"):
-            out.append(f"- Hybrid search, same queries: not run ({hy['unavailable']})")
-        elif hy:
-            out.append(f"- Hybrid search, same queries: hit@1 {hy['hit1']}/{hy['queries']}, hit@3 "
-                       f"{hy['hit3']}/{hy['queries']}" + bench_line(hy))
+    out.extend(benchmark_lines(b, trend))
     out += ["", "## Re-discovery",
             f"- Captures repeating an earlier capture from another session: {m['recaptured']}{trend('recaptured')}"
             + (f"; top: {', '.join(f'{t} (x{n})' for t, n in m['recaptured_topics'])}" if m["recaptured_topics"] else ""),
@@ -554,15 +590,30 @@ def render(r: dict) -> str:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="memex audit")
+    ap.add_argument("--benchmark-only", action="store_true",
+                    help="compare keyword search and briefs offline, without transcripts or writes")
     ap.add_argument("--since")
     ap.add_argument("--until")
-    ap.add_argument("--days", type=int, default=14)
+    ap.add_argument("--days", type=int)
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--lookups", action="store_true", help="list every lookup in the window with its output")
     ap.add_argument("--report", action="store_true", help="also write meta/audit/<date>.md in the vault")
     ap.add_argument("--record", action="store_true", help="append the key numbers to .memex/audit.jsonl")
     a = ap.parse_args(argv)
     v = ml.vault()
+    if a.benchmark_only:
+        if a.since or a.until or a.days is not None or a.lookups or a.report or a.record:
+            ap.error("--benchmark-only accepts only --json")
+        result = bench(v, offline=True)
+        if a.json:
+            print(json.dumps(result, indent=2))
+        elif result:
+            print("\n".join(benchmark_lines(result)))
+        else:
+            print("No benchmark rows in meta/audit/search-benchmark.tsv")
+        return 0
+    if a.days is None:
+        a.days = 14
     today = datetime.date.today()
     until = datetime.date.fromisoformat(a.until) if a.until else today
     since = datetime.date.fromisoformat(a.since) if a.since else until - datetime.timedelta(days=a.days - 1)
@@ -576,7 +627,7 @@ def main(argv=None):
             if s["kind"] != "work":
                 continue
             for t in s["tools_unique"]:
-                if set(operations(t)) & {"search", "read"}:
+                if set(operations(t)) & {"search", "read", "brief"}:
                     when = datetime.datetime.fromtimestamp(t["ts"]).strftime("%Y-%m-%d %H:%M") if t["ts"] else "?"
                     cmd, output = redact(t["cmd"])[0][:400], redact(t["text"])[0][:1200]
                     excerpt = f"## {when} {s['agent']} {Path(s['cwd']).name} · {s['file']} · tool {t['id']}\n$ {cmd}\n{output}\n"

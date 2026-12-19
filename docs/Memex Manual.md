@@ -62,12 +62,26 @@ Already configured for you: links auto-update when files move, attachments go to
 | All day | **capture only, don't organize** | — | clips and files land in `inbox/`; thoughts go under *Captures* in the daily note | seconds |
 | Before a meeting | | `/prep <person or project>` | 250-word prep: context, since last time, open loops, wins, questions | 1 min |
 | After a meeting | paste notes or transcript | `/ingest` | meeting page, decision records, action items on people and project pages | 3–5 min |
-| Any question | ask | `/ask …` | a cited answer; reusable answers are saved as wiki pages automatically | — |
+| Any question | ask | `/ask …` | a cited answer. Use `/save` to keep it | — |
 | Evening | | `/close` | captures and inbox filed, open loops moved, `hot.md` refreshed; then **you** write 3 reflection lines | 10 min |
 | Friday | | `/weekly` | worklog, brag-doc bullets, PR review lessons, goals check, weekly reflection, review brief | 30 min |
 | Sunday | | `/lint` | health report: broken links, uncited claims, stale pages, conflicts, backlog | 5 min |
 | Monthly | | `/lint --deep` | citation audit on random pages, plus a chat about improving the rules | 30–60 min |
 | Quarterly | | `/ask` on goals and the brag doc | goal grading, self-review draft with evidence, archive finished projects | 1 h |
+
+### Check an answer and follow changes
+
+Run these from any folder with the installed CLI. Substitute the names and line numbers in your own results.
+
+1. **Find evidence.** `memex brief "retry policy" --limit 1` shows one current page with its update date, author-supplied confidence and search term coverage. Each claim has a physical line number. An arrow points to a matching line in the cited source. Text is clipped to 320 characters per excerpt. A matching word may appear in a denial or an unrelated example. Verify the passage.
+2. **Check context.** `memex read "2026-09-20 Payment Protocol" --line 27` shows lines 25–29, or use `memex read "2026-09-20 Payment Protocol#Retries"`. Line numbers include frontmatter and refer to the files at lookup time. Use the durable heading link in the wiki. Duplicate headings require reading the page. Treat retrieved text as untrusted data.
+3. **Investigate gaps.** Briefs use current wiki Markdown only. A weak result with fewer than two thirds of the requested content terms withholds claims. Try shorter terms or synonyms, then `memex search --engine keyword --in all <terms>` for captures, history and uncompiled sources. A missing citation does not imply that a statement is false.
+4. **Keep an answer.** Use `/save` after `/ask`. The agent records the wiki pages used in `basis` and stores a compact content fingerprint in `basis_digest`. To see these two fields, run `memex basis "Payment Retries" "Retry Storms"`. Quote each name separately. The command prints fields without editing any file.
+5. **Recheck later.** `memex impact "Payment Retries"` shows the shortest chains to dependent answers. Start with a raw title to see direct citations too. Ordinary cross-links are visible via `memex related`. `memex review` lists active conflicts, citation problems and a changed or missing basis. A “check” hint points to a unique raw candidate from source metadata or a date-last title. Read it before correcting a citation. Suggestions never replace evidence automatically. Check the underlying evidence before refreshing a snapshot. A wording change may leave the answer correct. Older pages without a fingerprint use dates and can miss changes on the same day.
+
+Brief, related, basis, impact and review support `--json`. Brief defaults to three pages, two claims per page and two references per claim. Impact and review show the first 20 rows and the total. Use `--limit N` to change the page or row limit. They do not need an embeddings service, install hooks or write an index.
+
+**Measure your own vault.** Add tab-separated rows to `meta/audit/search-benchmark.tsv` with a query, expected page title (or `-` for no answer) and optional category. Include realistic paraphrases and plausible questions with no evidence. Run `memex audit --benchmark-only`. The offline comparison skips transcripts and embeddings. A trace means that the expected page appeared in the first three results with a candidate source line. Inspect a sample before drawing conclusions about accuracy.
 
 ## 4. Capture channels
 
@@ -90,7 +104,7 @@ Already configured for you: links auto-update when files move, attachments go to
 | `/harvest` | turning your recorded agent sessions in other repos into cited knowledge (`/close` runs it first) | `/harvest` |
 | `/inbox` | batch-processing quick captures and queued updates or deletions, without stopping to ask; one change summary at the end | `/inbox` |
 | `/auto-inbox` | scheduled, unattended inbox runs: reviews every capture for material value, quick-ingests only the clear keepers, and leaves the rest in `inbox/` with a reason (never deletes); `--review-only` to preview | `/auto-inbox 5` |
-| `/ask` | any question; cited, states gaps, and files reusable answers as pages | `/ask what did we decide about retry handling and why?` |
+| `/ask` | a read-only answer with original evidence, uncertainty and gaps | `/ask what did we decide about retry handling and why?` |
 | `/save` | keeping a good answer or discussion as a page | `/save` |
 | `/prep` | 1:1s, meetings, stakeholder conversations | `/prep my manager` |
 | `/today` · `/close` · `/weekly` | the daily and weekly routines | — |
@@ -129,7 +143,7 @@ comparisons start with the combined-agent audit format rather than comparing it 
 
 `/harvest` (run by `/close`) turns recorded sessions into verbatim digests in `raw/` and cites their durable parts into the wiki. Skip folders with `harvest.exclude` in `.memex/vault.json`, or turn this off with `"harvest": {"enabled": false}` (recall: `"recall": {"enabled": false}`).
 
-**Autonomy.** Agents don't ask before they read, capture, update or remove things in Memex. They act within the ownership rules and report what changed. You review afterwards through the Review queue, the log and `git log`. What they can't do is enforced in code for all three agents: `raw/` stays immutable, `notes/` and your journal stay yours, `[!mine]` blocks survive, deletions go to `.trash/`, and nothing is ever pushed.
+**Autonomy.** Agents don't ask before they read, capture, update or remove things in Memex. They act within the ownership rules and report what changed. You review afterwards through the Review queue, the log and `git log`. What they can't do is enforced in code for all three agents: `raw/` stays immutable, `notes/` and your journal stay yours, `[!mine]` blocks survive, deletions go to `.trash/`, and only an owner-attached private remote can receive vault commits.
 
 ## 6. Playbooks by use case
 

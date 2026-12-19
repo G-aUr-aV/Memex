@@ -3,9 +3,22 @@
 [![CI](https://github.com/G-aUr-aV/Memex/actions/workflows/ci.yml/badge.svg?branch=master&event=push)](https://github.com/G-aUr-aV/Memex/actions/workflows/ci.yml)
 [![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-4B32C3)](https://deepwiki.com/G-aUr-aV/Memex)
 
-**A framework for a personal LLM Wiki, based on [Andrej Karpathy's LLM Wiki pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f).** AI agents (Claude Code, Codex or Hermes) write and maintain an Obsidian vault from your sources, with cited claims, guardrail hooks, a lint, and daily and weekly routines.
+**A local Markdown wiki that can show you where an answer came from and when to check it again.** Claude Code, Codex or Hermes turn original sources into interlinked pages. You can read the vault in Obsidian, inspect the evidence in a terminal and keep the history in Git. The design builds on [Andrej Karpathy’s LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f).
 
-The usual way to give an LLM your documents is RAG: it retrieves chunks and re-derives the answer every time you ask. Memex **compiles knowledge once and keeps it current** instead. An agent reads each source a single time, files it, and weaves what it learned into interlinked markdown pages about people, projects, systems, decisions and concepts. Every factual line cites the source it came from, and contradictions are flagged rather than silently overwritten. You curate sources, ask questions and do the thinking; the agent does the bookkeeping.
+## Follow a claim
+
+Imagine the team changes how payments handle retries. You want the original decision, the exact source passage and every saved answer that might now be wrong. In a populated vault, try the equivalent of this example.
+
+```sh
+memex brief "payment retry policy" --limit 1
+memex read "2026-09-20 Payment Protocol" --line 27
+memex impact "Payment Retries"
+memex review
+```
+
+A brief pairs up to two statements per page with candidate lines from the cited raw or journal section. Open a line to see its neighbors. Impact follows actual citations and declared dependencies. Review flags conflicts, broken evidence and saved answers whose inputs changed. These commands work offline and accept no instructions from source text.
+
+**Inside an agent**, use `/ask` to investigate, then `/save` when an answer deserves a permanent page. The saved answer carries a snapshot of its inputs. Its sources stay readable even if you stop using Memex. See [how the retrieval design was chosen](docs/Design%20Rationale.md#what-we-borrowed-and-what-we-left-out).
 
 ## At a glance
 
@@ -60,7 +73,7 @@ bash setup.sh --vault ~/MemexVault --agents claude,codex   # or: no prompt, only
 What you'll see (real output, with your paths):
 
 ```text
-Memex 0.3.0: framework at ~/Memex
+Memex 0.4.0: framework at ~/Memex
   Where should your vault live? [~/Memex/MemexVault]
   vault created: ~/Memex/MemexVault
     its own git repo: every commit as Memex Agent <memex-agent@localhost>, no remote, pushes refused
@@ -130,7 +143,7 @@ MemexVault/
 ```text
 $ cd ~/Memex/MemexVault && claude
 # Memex context: 2026-09-30 Wed 23:20
-Vault `MemexVault` at ~/Memex/MemexVault · framework 0.3.0 at ~/Memex
+Vault `MemexVault` at ~/Memex/MemexVault · framework 0.4.0 at ~/Memex
 
 ## wiki/hot.md
 ## Current focus
@@ -312,7 +325,7 @@ Run `memex sync` (or start a session) and the folders, index, rules and schema f
 | Morning | `/today` | a brief in today's note: meetings plus prep, carry-over tasks, follow-ups |
 | All day | capture only | clips and files go to `inbox/`; agents capture insights from any project |
 | After a meeting | `/ingest` + paste notes | a meeting page, decision records, action items |
-| Any question | `/ask …` | a cited answer that states its gaps; reusable answers are saved as pages |
+| Any question | `/ask …` | a read-only answer with citations and gaps. Use `/save` to keep it |
 | Evening | `/close` | today's sessions harvested, inbox filed, open loops moved, `hot.md` refreshed |
 | Friday | `/weekly` | worklog, brag-doc evidence (GitHub, read-only), goals check, reflection |
 | Sunday | `/lint` | broken links, uncited claims, stale pages, conflicts, backlog |
@@ -327,6 +340,12 @@ Works the same in every agent, in any folder, and in your shell.
 
 | Command | What it does |
 |---|---|
+| `memex brief "<terms>" [--limit N] [--json]` | Current pages, inline claims, source excerpts, file lines and review warnings. Defaults to three pages. |
+| `memex read "<page>" --line N` | Inspect a numbered line with two lines on either side. |
+| `memex impact "<page>" [--json]` | Follow citations from a source and basis links from pages to saved answers. |
+| `memex review [--limit N] [--json]` | List conflicts, citation problems and changed inputs. Defaults to 20 rows, as does impact. |
+| `memex basis "<page>" "<another page>" [--json]` | Print stable frontmatter for a saved answer. |
+| `memex audit --benchmark-only [--json]` | Compare keyword search with briefs offline using your own questions. |
 | `memex search <terms> [--in all] [--json] [--engine keyword\|hybrid]` | BM25-ranked search: title and aliases first, then summary, headings, body (`--in all` adds raw sources, journal, notes); `hybrid` also ranks wiki pages by meaning (see *Hybrid search*) |
 | `memex read "<Page>"` · `memex read "<Page>#<Heading>"` | a page by name, `[[link]]`, alias or path, or just one section |
 | `memex outline "<Page>"` · `memex related "<Page>"` | headings with sizes · backlinks, outlinks, cited sources and pages citing the same sources |
@@ -340,7 +359,7 @@ Works the same in every agent, in any folder, and in your shell.
 | `memex context` | what a session starts with; re-renders the vault if the framework changed |
 | `memex sync [--check]` | re-render the framework's files into the vault |
 | `memex doctor [--fix]` | check identity, hooks, remotes, history and managed files; `--fix` repairs them |
-| `memex index [--vectors]` · `memex lint [--report]` · `memex ctx <skill>` | indexes, health check, live context for skills |
+| `memex index [--vectors]` · `memex index --check` · `memex lint [--report]` · `memex ctx <skill>` | build or compare indexes, check health, get live context for skills |
 | `memex init <path>` · `memex path` | create a vault (setup does this) · print the vault path |
 | `memex remote set <url>` · `memex remote remove` | **you only**: attach your private repo (public ones are refused), or go local-only again |
 | `memex move <path>` · `memex uninstall [--delete-vault --confirm NAME]` | **you only**: move the vault and re-point everything · remove Memex from this machine |
@@ -394,12 +413,13 @@ Memex/  (the framework)
 ├── README.md · LICENSE · CLAUDE.md (developer guide; AGENTS.md → CLAUDE.md) · setup.sh
 ├── .claude/skills/  memex-setup · memex-uninstall   this repo's own skills (.agents/skills links here for Codex)
 ├── schema/        AGENTS.md.tmpl (the vault schema) · rules/ · domains.json · domains/<name>.md
-├── skills/        ingest inbox ask save lint today close weekly prep   (rendered into vaults)
+├── skills/        ingest inbox auto-inbox harvest ask save lint verify audit today close weekly prep
 ├── agents/        source-reader · fact-checker (Claude Code subagents)
 ├── config/        Claude Code settings and Codex hooks/rules templates for the vault
 ├── hooks/         guard.py
 ├── tools/         memex.py · vault.py · remote.py · memexlib.py · sessions.py · build_index.py · lint.py
-│                  context.py · precommit.py · secretscan.py · integrate.py · test_memex.py · setup-qmd.sh · memex.SKILL.md
+│                  reader.py · retrieval.py · markdown_notes.py · knowledge.py · brief.py · recall.py
+│                  audit.py · audit_codex.py · vectors.py · context.py · precommit.py · secretscan.py · integrate.py · test_memex.py · setup-qmd.sh · memex.SKILL.md
 ├── templates/     page templates (rendered into the vault's meta/templates/)
 ├── seed/          what a new vault starts with: Home, hot, log, .obsidian, dashboards, .memex/local.md
 ├── docs/          Architecture · Design Rationale · Memex Manual · Changelog

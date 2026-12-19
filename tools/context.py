@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from memexlib import git, require_vault  # noqa: E402
+from memexlib import as_list, git, require_vault  # noqa: E402
 
 ROOT = require_vault()
 TODAY = datetime.date.today()
@@ -111,10 +111,6 @@ def harvest(limit=15):
     if unparsed:
         print(f"WARNING: {unparsed} of these are in a transcript format Memex doesn't recognize (UNPARSED); "
               "tell the owner and leave them for a framework update.")
-
-
-def as_list(x):
-    return [str(i) for i in x] if isinstance(x, list) else ([str(x)] if x else [])
 
 
 def repo_paths():

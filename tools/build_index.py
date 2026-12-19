@@ -5,7 +5,7 @@ Writes wiki/index.md (root) and one "<Title>.md" section index per active domain
 folder order come from the domain config: schema/domains.json plus the vault's .memex/). Generated
 indexes of domains the vault no longer uses are removed. Each line: - [[Page]] — summary · status · updated.
 Never hand-edit the outputs; fix `summary:` instead.
-Usage: memex index  (or python3 tools/build_index.py)
+Usage: memex index [--check]
 """
 import argparse
 import sys

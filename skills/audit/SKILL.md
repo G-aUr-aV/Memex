@@ -14,10 +14,11 @@ Window and options: $ARGUMENTS. The default is the last 14 days, judging 8 looku
    - *Searched for and not found*: the wiki may lack that knowledge, or a page may be missing an alias.
    - *Shown, never opened*: the session may have needed nothing beyond the recalled line (a `recall:` command is usable without a read); or the page's `recall:` or summary doesn't say why a session there needs it; or its `repo:` / `applies_to:` is too broad.
    - *Most-opened files*: if the repo's playbook or system page doesn't name these files and what each is for, sessions may be rediscovering them.
+   - *Briefs*. Check whether source lines actually support the answer on a sample. Report retrieval, traceability and judged support separately. Include known gaps as no-answer cases in the benchmark.
    - *Hybrid search, same queries* (when present): hybrid is worth making the default only if it finds queries the keyword line misses, loses none the keyword line finds, answers no more no-answer queries, and its p95 stays within what the owner accepts.
 
 2. **Judge a sample of real lookups.** The numbers can't tell whether a lookup helped.
-   - `memex audit <window> --lookups` lists every `memex search` and `read` with its output, and the transcript path and tool id.
+   - `memex audit <window> --lookups` lists every `memex search`, `memex brief` and `memex read` with its output, and the transcript path and tool id.
    - Pick up to N, spread across sessions and repos, not N from one session.
    - For each one, read the transcript read-only around that tool id: the user's request, the lookup, and the agent's next messages and actions. Judge:
      - `relevance`: 0 = nothing relevant, 1 = tangential, 2 = about the task;

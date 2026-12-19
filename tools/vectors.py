@@ -88,7 +88,7 @@ def embed(cfg: dict, texts, timeout) -> list:
 
 
 def page_text(d, model: str) -> str:
-    """What is embedded for a page (a doc from memex.docs()): its name, aliases, summary and opening."""
+    """What is embedded for a page (a doc from retrieval.docs()): its name, aliases, summary and opening."""
     fm = d["fm"]
     aliases = fm.get("aliases")
     aliases = ", ".join(str(a) for a in aliases) if isinstance(aliases, list) else str(aliases or "")

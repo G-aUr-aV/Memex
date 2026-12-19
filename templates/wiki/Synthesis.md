@@ -5,6 +5,7 @@ status: active
 summary: 
 question: 
 basis: []
+basis_digest:
 sources: []
 filed: {{date:YYYY-MM-DD}}
 tags: []
