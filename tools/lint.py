@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from memexlib import (TYPE_FOLDERS, REQUIRED, FACTUAL_TYPES, LINK, build_resolver, domain_names,  # noqa: E402
                       frontmatter, generated, iter_files, norm_heading, norm_text, rel, require_vault, special)
 from markdown_notes import headings, prose, INLINE
-from secretscan import CARD, SECRETS, SOFT_SECRETS, luhn  # noqa: E402
+from secretscan import CARD, DETECTORS, SOFT_SECRETS, luhn  # noqa: E402
 
 ROOT = require_vault()
 DOMAINS = domain_names(ROOT)
@@ -62,7 +62,7 @@ def main():
     for p in list(md_files) + list(iter_files(exts=(".txt", ".canvas", ".base"))):
         t = texts.get(p) or p.read_text(encoding="utf-8", errors="ignore")
         r = rel(p)
-        for label, rx in SECRETS:
+        for label, rx in DETECTORS:
             if rx.search(t):
                 errors.append(f"{r}: possible {label} — remove it and store a pointer instead")
         for m in CARD.finditer(t):

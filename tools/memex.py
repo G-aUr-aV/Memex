@@ -57,6 +57,7 @@ import memexlib as ml  # noqa: E402
 from memexlib import FRAMEWORK, LINK, VERSION, VaultError, fail, frontmatter, iter_files, rel  # noqa: E402
 
 import reader
+from secretscan import hits as matched_labels
 from retrieval import compiled_into, docs, near_duplicates
 from recall import inbox_stall, mark_shown, prompt_recall, recall, stall_line
 
@@ -207,7 +208,6 @@ def yaml_str(s: str) -> str:
 
 
 def cmd_capture(a):
-    from secretscan import hits as secret_hits
     v = ml.require_vault()
     domains = ml.domain_names(v)
     domain = a.domain or domains[0]
@@ -222,7 +222,7 @@ def cmd_capture(a):
         fail(f"--domain must be one of: {', '.join(domains)}")
     if a.action != "create" and not a.target:
         fail(f"--action {a.action} needs --target \"<Page>\"")
-    found = secret_hits("\n".join([title, a.why or "", a.source or "", a.project or "", a.target or "", body]))
+    found = matched_labels("\n".join([title, a.why or "", a.source or "", a.project or "", a.target or "", body]))
     if found:
         fail(f"capture refused: possible {', '.join(found)}. Remove it (store a pointer such as "
              "'1Password: <item>') and retry.")
@@ -277,6 +277,8 @@ def relink(v: Path, old: str, new: str):
 def cmd_file(a):
     """File an inbox item into raw/<domain>/ (the move /ingest, /inbox and /harvest do), without Obsidian."""
     v = ml.require_vault()
+    if matched_labels(a.path + "\n" + (a.name or "")):
+        fail("file refused: sensitive filename. Remove the sensitive value before filing.")
     src = Path(a.path)
     src = src if src.is_absolute() else (Path.cwd() / src if (Path.cwd() / src).exists() else v / src)
     if not src.is_file() or not inside(src) or rel(src).split("/", 1)[0] != "inbox":
@@ -292,12 +294,11 @@ def cmd_file(a):
     if dest.exists():
         fail(f"{rel(dest)} already exists; raw/ is create-only, so pick another name")
     try:
-        from secretscan import hits as secret_hits
-        found = secret_hits(src.read_text(encoding="utf-8"))
+        found = matched_labels(src.read_text(encoding="utf-8"))
     except UnicodeDecodeError:
         found = []  # not text: nothing the patterns can read
     if found:
-        fail(f"file refused: possible {', '.join(found)} in {rel(src)}. raw/ can't be edited afterwards, so the item "
+        fail(f"file refused: possible {', '.join(found)} in inbox content. raw/ can't be edited afterwards, so the item "
              "stays in inbox/: replace the value there with [REDACTED: <kind>], then file it again.")
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(src), str(dest))

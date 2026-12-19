@@ -9,6 +9,8 @@ Notable changes to the Memex framework. The format follows [Keep a Changelog](ht
 
 ### 0.4.0 — traceable answers
 
+- Filing rejects sensitive source and destination names before displaying them. Content warnings report only detector labels.
+
 - Added `memex commit --local-only` to defer the push for one commit while retaining all normal checks. A later sync includes that history.
 
 - Fixed sync on sandboxes with read-only Git metadata. Unchanged exclusions are left alone. Required exclusion changes happen before rendering, and failed index builds prevent a new sync record. `memex sync --check` compares managed content and exclusion rules.

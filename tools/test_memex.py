@@ -754,6 +754,17 @@ class TestCLI(Sandbox):
         page.unlink()
         (self.V / "inbox/again.md").unlink()
 
+    def test_file_never_echoes_sensitive_names(self):
+        clip = self.V / "inbox/safe.md"
+        clip.write_text("safe content")
+        self.addCleanup(clip.unlink)
+        for args in [(f"inbox/{FAKE_KEY}.md",), ("inbox/safe.md", "--name", f"{FAKE_KEY}.md")]:
+            r = self.memex("file", *args, "--domain", "learning")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertNotIn(FAKE_KEY, r.stderr + r.stdout)
+            self.assertIn("sensitive filename", r.stderr)
+            self.assertTrue(clip.exists())
+
     def test_file_refuses_a_secret_before_it_reaches_raw(self):
         clip = self.V / "inbox/leaky clip.md"
         clip.write_text(f"---\ntitle: Leaky\nsource: https://example.com\n---\nexport KEY={FAKE_KEY}\n")
