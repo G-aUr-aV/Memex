@@ -242,6 +242,8 @@ sequenceDiagram
 
 ### Measure memory on your own work
 
+Search ranks the subject of a question and preserves exact titles and aliases. Current answers and prompt suggestions ignore wiki Timeline sections. Include “timeline” or “history” in a keyword search to find old entries.
+
 `memex audit --days 14` follows interactive sessions from automatic suggestions to later reads, capture attempts, receipts, raw files and compiled pages. It flags unconfirmed writes and turns with decision wording but no receipt. Check later coverage before treating a lead as a missed save. A link alone cannot tell you whether the page helped. Reports include parsing limits. Compressed Codex sessions need Python with `compression.zstd` (3.14+).
 
 Keep private questions in the vault's `meta/audit/search-benchmark.tsv`. The first two columns are the question and expected page, or `-` for no answer. Optional columns specify category, suite, expected prompt suggestion (`-` for silence), and a phrase to find in cited evidence. The [manual](docs/Memex%20Manual.md) explains how to judge the results.
@@ -251,11 +253,13 @@ memex audit --benchmark-only --suite legacy
 umask 077
 baseline=$(mktemp "$HOME/memex-before.XXXXXXXX")
 memex audit --benchmark-only --json > "$baseline"
-# After a change, fail on any lost check, removed case or changed target.
-memex audit --benchmark-only --compare "$baseline"
+# Use identical inputs to compare code changes.
+memex audit --benchmark-only --compare "$baseline" --strict
+# Score a separate, previously unseen TSV without changing the vault.
+memex audit --benchmark-only --holdout "$HOME/private/holdout.tsv"
 ```
 
-The summary points to TSV lines that warrant review. If the searchable wiki or inbox changed, compare both code versions on the same snapshot before attributing a score change to the code. Store baseline files privately outside the framework. Benchmark mode skips transcript access and writes. It works offline by default. Add `--hybrid` to both comparison commands to include the local model and require it to respond.
+The summary separates gains, first-place shifts and lost coverage. On an unchanged corpus every loss fails. After the wiki or inbox changes, a first-place loss alone can pass if the same target is still found within the measured window. Use `--strict` to fail on every loss. Compare both code versions on identical data before attributing a change to the code. Keep accurate notes intact when rankings move. Store baseline files privately outside the framework. Benchmark mode skips transcript access and writes. It works offline by default. Add `--hybrid` to both comparison commands to include the local model and require it to respond.
 
 Settings live in `.memex/vault.json` (`recall`, `harvest`, `backup`, `search`).
 

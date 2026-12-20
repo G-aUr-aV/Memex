@@ -35,7 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import memexlib as ml  # noqa: E402
 import retrieval
 import memory_audit
-from evaluation import bench, compare, review_lines
+from evaluation import bench, comparison, review_lines
 from sessions import capture_title, memex_ops, owner_text, receipts, zstd
 import recall  # noqa: E402
 import audit_codex  # noqa: E402
@@ -527,8 +527,13 @@ def main(argv=None):
                     help="evaluate keyword search, cited evidence and prompt recall offline, without transcripts or writes")
     ap.add_argument("--hybrid", action="store_true",
                     help="also test the local vector engine in benchmark mode. Fail if unavailable")
-    ap.add_argument("--suite", help="benchmark only the selected split (default all, original rows are legacy)")
-    ap.add_argument("--compare", type=Path, help="fail on any check lost since a JSON benchmark")
+    selection = ap.add_mutually_exclusive_group()
+    selection.add_argument("--suite", help="benchmark only the selected split (default all, original rows are legacy)")
+    selection.add_argument("--holdout", type=Path, metavar="FILE.tsv",
+                           help="evaluate a separate set of questions absent from the usual benchmark")
+    ap.add_argument("--compare", type=Path, help="compare each check with a JSON baseline")
+    ap.add_argument("--strict", action="store_true",
+                    help="fail even on first-place losses with retained matches after the corpus changes")
     ap.add_argument("--since")
     ap.add_argument("--until")
     ap.add_argument("--days", type=int)
@@ -537,36 +542,46 @@ def main(argv=None):
     ap.add_argument("--report", action="store_true", help="also write meta/audit/<date>.md in the vault")
     ap.add_argument("--record", action="store_true", help="append the key numbers to .memex/audit.jsonl")
     a = ap.parse_args(argv)
+    if a.strict and not a.compare:
+        ap.error("--strict requires --compare")
     v = ml.vault()
     if a.benchmark_only:
         if a.since or a.until or a.days is not None or a.lookups or a.report or a.record:
-            ap.error("--benchmark-only accepts only --json, --suite, --hybrid and --compare")
-        lost = []
+            ap.error("--benchmark-only accepts only --json, --suite, --holdout, --hybrid, --compare and --strict")
         try:
-            result = bench(v, benchmark_only=True, suite=a.suite, hybrid=a.hybrid)
-            if not result and (a.suite or a.compare or a.hybrid):
+            result = bench(v, benchmark_only=True, suite=a.suite, hybrid=a.hybrid, holdout=a.holdout)
+            if not result and (a.suite or a.holdout or a.compare or a.hybrid):
                 ap.error("no benchmark cases selected")
             if a.compare:
                 baseline = json.loads(a.compare.read_text(encoding="utf-8"))
-                lost = compare(baseline, result)
-                result["regressions"] = lost
-                if "corpus" in baseline:
-                    result["corpus_changed"] = baseline["corpus"] != result["corpus"]
+                result.update(comparison(baseline, result, strict=a.strict))
         except (ValueError, OSError) as e:
             ap.error(clean(str(e)))
         if a.json:
             print(json.dumps(result, indent=2))
         elif result:
+            if a.holdout:
+                print("Holdout only. Line numbers refer to the separate TSV.")
             print("\n".join([*benchmark_lines(result), *review_lines(result)]))
             if a.compare:
-                if result.get("corpus_changed"):
+                print("Benchmark cases changed." if result["case_set_changed"] else "Same benchmark cases.")
+                if "corpus_changed" not in result:
+                    print("Search corpus fingerprint unavailable. All losses fail the comparison.")
+                elif result["corpus_changed"]:
                     print("Search corpus changed. Compare both versions on the same wiki and inbox to isolate code changes.")
-                print(f"{len(lost)} case(s) regressed or missing", *lost, sep="\n")
+                else:
+                    print("Same search corpus.")
+                rank_only = set(result["rank_only"])
+                print(f"{len(result['regressions'])} case(s) with losses or missing, {len(rank_only)} rank only")
+                for line in result["regressions"]:
+                    print(line + (" (rank only)" if line in rank_only else ""))
+                print(f"{len(result['improvements'])} case(s) with gains", *result["improvements"], sep="\n")
+                print("Comparison failed." if result["failed"] else "Comparison passed.")
         else:
             print("No benchmark rows in meta/audit/search-benchmark.tsv")
-        return int(bool(lost))
-    if a.suite or a.compare or a.hybrid:
-        ap.error("--suite, --hybrid and --compare require --benchmark-only")
+        return int(result["failed"]) if a.compare else 0
+    if a.suite or a.holdout or a.compare or a.hybrid:
+        ap.error("--suite, --holdout, --hybrid and --compare require --benchmark-only")
     if a.days is None:
         a.days = 14
     today = datetime.date.today()

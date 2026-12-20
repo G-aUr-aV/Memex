@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 import memexlib as ml
-from markdown_notes import HEADING, INLINE, prose
+from markdown_notes import HEADING, INLINE, prose, spans
 from memexlib import LINK, as_list, frontmatter, iter_files, norm_heading, rel
 
 SCOPES = {"default": ["wiki", "inbox"], "wiki": ["wiki"], "inbox": ["inbox"], "raw": ["raw"], "journal": ["journal"],
@@ -23,6 +23,34 @@ def words(s: str):
     return [stem(w) for w in WORD.findall(s.lower())]
 
 
+def body_fields(body):
+    heads = [line.lstrip("#").strip() for line in body.splitlines() if line.startswith("#")]
+    return {"headings": words(" ".join(heads)), "body": words(body)}
+
+
+def current_page(doc):
+    """Keep the original for history, duplicate detection and graph construction.
+    Blank timeline lines for physical citations, omit them entirely for embeddings.
+    Cache the view for repeated questions on the same in-memory snapshot.
+    """
+    if "embedding_body" in doc or not doc["path"].startswith("wiki/"):
+        return doc
+    if "current" not in doc:
+        lines = doc["body"].splitlines(keepends=True)
+        ranges = list(spans(lines, "Timeline"))
+        if not ranges:
+            doc["current"] = None
+        else:
+            for start, end in ranges:
+                lines[start:end] = [None] * (end - start)
+            text = "".join(line for line in lines if line is not None)
+            body = "".join(line if line is not None else "\n" for line in lines)
+            removed = {doc["offset"] + i + 1 for i, line in enumerate(lines) if line is None}
+            doc["current"] = dict(doc, body=body, embedding_body=text, timeline_lines=removed,
+                                  fields={**doc["fields"], **body_fields(text)})
+    return doc["current"] or doc
+
+
 def docs(v: Path, scope: str):
     skip = ml.generated(v) | {"wiki/log.md", "wiki/hot.md"}
     for top in SCOPES[scope]:
@@ -36,7 +64,6 @@ def docs(v: Path, scope: str):
             text = p.read_text(encoding="utf-8", errors="ignore")
             fm, body = frontmatter(text)
             offset = text.count("\n") - body.count("\n")
-            heads = [l.lstrip("#").strip() for l in body.splitlines() if l.startswith("#")]
             aliases = as_list(fm.get("aliases"))
             if scope == "inbox":
                 # A capture may not mention its project in the body. Keep this out
@@ -46,8 +73,7 @@ def docs(v: Path, scope: str):
                    "names": [words(p.stem), words(str(fm.get("title") or ""))] + [words(x) for x in as_list(fm.get("aliases"))],
                    "fields": {
                 "title": words(p.stem), "aliases": words(" ".join(aliases)),
-                "summary": words(str(fm.get("summary") or "")), "headings": words(" ".join(heads)),
-                "body": words(body)}}
+                "summary": words(str(fm.get("summary") or "")), **body_fields(body)}}
 
 
 def is_source(d) -> bool:
@@ -481,13 +507,17 @@ def intent(query):
 
 
 def prefer(doc, purpose, focus):
-    """Bounded prior. A related runbook beats a dated incident for procedural questions."""
+    """Bounded tie-breakers for page type and the specificity of a title match."""
     kind = doc["fm"].get("type")
+    weight = 1.0
     if purpose and purpose == kind:
-        return 1.2
-    if kind in ("incident", "decision") and not purpose and len(focus) > 1:
-        return 0.9
-    return 1.0
+        weight = 1.2
+    elif kind in ("incident", "decision") and purpose in ("", "playbook") and len(focus) > 1:
+        weight = 0.9
+    # Raw term frequency saturates on long pages. Reward coverage of a
+    # concise title without giving a lengthy title a bonus for every word.
+    title = set(focus_words(doc["fields"]["title"]))
+    return weight * (1 + 0.1 * len(title.intersection(focus)) / max(1, len(title)))
 
 
 def link_targets(d) -> set:
@@ -541,11 +571,11 @@ def compiled_into(v: Path, d) -> str:
     return ""
 
 
-def rank(v: Path, query: str, scope="default", corpus=None, *, focus=None, expand=False):
+def rank(v: Path, query: str, scope="default", corpus=None, *, focus=None):
     """BM25 over weighted fields (title and aliases ×3, summary ×2, headings ×1.5, body ×1), scaled by prior().
     A page whose title or an alias is exactly the query comes first. Pages that contain every term come next; if
-    none do, pages with some of the terms are returned instead. Briefs pass preprocessed focus words
-    to retain partial matches for coverage-aware ranking."""
+    none do, pages with some of the terms are returned instead. Focused searches and briefs
+    retain partial matches for reranking. Duplicate detection passes literal terms."""
     qwords = words(query) if focus is None else focus
     terms = list(dict.fromkeys(qwords))
     corpus = list(docs(v, scope)) if corpus is None else corpus
@@ -569,17 +599,14 @@ def rank(v: Path, query: str, scope="default", corpus=None, *, focus=None, expan
             scored.append((matched, score * prior(d), d))
     full = [s for s in scored if s[0] == len(terms)]
     pool = full if full and focus is None else scored
-    if full and expand:
-        # Don't discard otherwise complete matches just because a question contains "how" or "the".
-        topic = focus_words(terms)
-        if topic and len(topic) != len(terms):
-            pool = [item for item in scored if term_cover(item[2], topic)[0] == len(topic)]
     pool.sort(key=lambda s: (qwords not in s[2]["names"], s[0] < len(terms), -s[1], s[2]["path"]))
     return terms, [(round(s, 3), d) for _, s, d in pool], not bool(full)
 
 
 RRF_K, FUSE_DEPTH, INLINE_STALE = 60, 50, 20
 RETIRED = ("superseded", "archived")
+HISTORY = re.compile(r"\b(?:timeline|history|historical|previously|change ?log)\b", re.I)
+INTERROGATIVE = re.compile(r"^\s*(?:how|what|when|where|who|which|why|does|did|could|should|would)\b", re.I)
 
 
 def fuse(v: Path, query: str, corpus, hits, cfg, vecs=None):
@@ -613,9 +640,22 @@ def search(v: Path, query: str, scope="default", engine=None, *, corpus=None, ve
     query = subject_query(query, corpus)
     qwords = words(query)
     focus, purpose = focus_words(qwords), intent(query)
-    terms, hits, partial = rank(v, query, scope, corpus, expand=True)
+    if not HISTORY.search(query):
+        corpus = [current_page(d) for d in corpus]
+    # Filter framing before BM25 and full-match selection for questions.
+    # Preserve literal phrases like "not found" and searches of raw records.
+    exact = any(qwords in doc["names"] for doc in corpus)
+    question = query.rstrip().endswith("?") or INTERROGATIVE.match(query)
+    focused = focus if question and not exact and "wiki" in SCOPES[scope] else None
+    terms, hits, partial = rank(v, query, scope, corpus, focus=focused or None)
     hits = [(round(score * prefer(doc, purpose, focus), 3), doc) for score, doc in hits]
     hits.sort(key=lambda h: -h[0])
+    if not partial and focused and len(terms) > 1:
+        # Preserve strong partial matches, but don't give a stray word the
+        # same fusion vote as a page covering the entire request.
+        full = {d["path"] for _, d in hits if term_cover(d, terms)[0] == len(terms)}
+        best = max((s for s, d in hits if d["path"] in full), default=0)
+        hits = [(s, d) for s, d in hits if s >= best or d["path"] in full]
     note = ""
     if (engine or cfg["engine"]) == "hybrid" and terms and "wiki" in SCOPES[scope]:  # only wiki pages have vectors
         import vectors

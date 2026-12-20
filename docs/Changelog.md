@@ -7,6 +7,8 @@ Notable changes to the Memex framework. The format follows [Keep a Changelog](ht
 
 ## Unreleased
 
+- Current retrieval ignores wiki Timeline entries and keeps question framing out of keyword scores. Explicit history searches, exact names and physical citations remain available.
+- Benchmark mode accepts a separate `--holdout` TSV and reports gains alongside losses. With a changed corpus, first-place shifts alone can pass when the original targets remain in range. Use `--strict` with `--compare` for the previous fail-on-any-loss behavior.
 - Routine context switches no longer trigger a decision reminder. Explicit standing choices still qualify and retrospective review retains broader leads.
 - Search and briefs now check the requested transfer and its target together. Separate mentions of a design format and a general export feature no longer justify a cited answer.
 - Benchmark comparisons flag changes to the searchable wiki and inbox while retaining every per-question check and compatibility with earlier snapshots.

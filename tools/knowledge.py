@@ -10,7 +10,7 @@ from typing import NamedTuple
 import memexlib as ml
 from memexlib import as_list
 from markdown_notes import INLINE, prose, spans
-from retrieval import RETIRED, docs
+from retrieval import RETIRED, current_page, docs
 
 
 class Link(NamedTuple):
@@ -65,6 +65,7 @@ class Wiki:
         self.bases = defaultdict(set)
         self.citing = defaultdict(set)
         self.sources = defaultdict(set)
+        self.rank_neighbors = defaultdict(set)
         self.raw_names = defaultdict(set)
         for p in paths:
             name = ml.rel(p, root)
@@ -73,6 +74,7 @@ class Wiki:
         self._files = {}
         self._ranges = {}
         for path, doc in self.pages.items():
+            timeline = current_page(doc).get("timeline_lines", ())
             for target, heading, line, kind in references(doc):
                 dest, error = self.resolve(target)
                 if kind == "basis":
@@ -87,6 +89,13 @@ class Wiki:
                     error = error or "citation must point to raw/ or journal/"
                 if dest and dest != path:
                     self.incoming[dest].add(path)
+                    # Historical links remain navigable but cannot break a
+                    # tie between otherwise equally relevant current answers.
+                    if line not in timeline:
+                        if dest in self.pages:
+                            self.rank_neighbors[dest].add(path)
+                        elif dest.startswith(("raw/", "journal/")):
+                            self.rank_neighbors[path].add(dest)
                 self.out[path].append(Link(target, heading, line, kind, dest, error))
 
     def resolve(self, target):

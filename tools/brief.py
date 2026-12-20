@@ -7,7 +7,7 @@ from typing import NamedTuple
 from markdown_notes import HEADING, INLINE
 from memexlib import LINK
 from retrieval import (DESTINATION, PROMPT_GENERIC, RETIRED, STOP, VERSION, WORD, anchored, coherent,
-                       content_lines, detail_present,
+                       content_lines, current_page, detail_present,
                        focus_words, fold_covered, intent, named_topic, phrase_in, prefer, rank, related_forms,
                        requested_transfer, requested_versions, stem, subject_query, summary_for, term_cover,
                        unsupported, words)
@@ -337,7 +337,7 @@ def graph_rank(wiki, hits, query_words, terms, purpose):
     def key(hit):
         score, doc = hit
         path = doc["path"]
-        neighbors = len(wiki.incoming[path]) + len(wiki.sources[path])
+        neighbors = len(wiki.rank_neighbors[path])
         bonus = min(0.25, 0.1 * math.log1p(neighbors))
         tier = {"full": 0, "partial": 1, "weak": 2}[coverage(doc, terms)]
         # An almost verbatim long title is stronger than boilerplate elsewhere.
@@ -361,7 +361,7 @@ def dedicated_page(doc, topic, focus):
 
 def brief(wiki, query, limit):
     # Filter before ranking so a retired full match cannot suppress current partial matches.
-    corpus = [d for d in wiki.pages.values() if str(d["fm"].get("status")) not in RETIRED]
+    corpus = [current_page(d) for d in wiki.pages.values() if str(d["fm"].get("status")) not in RETIRED]
     query = subject_query(query, corpus)
     query_words = words(query)
     exact = any(query_words in d["names"] for d in corpus)

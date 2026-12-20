@@ -7,8 +7,8 @@ from pathlib import Path
 
 import memexlib as ml
 from memexlib import as_list, frontmatter, iter_files, rel
-from retrieval import (PROMPT_GENERIC, PROMPT_MACHINE, RETIRED, STOP, WORD, anchored, docs, focus_words, intent,
-                       is_source, missing_qualifier, phrase_in, prefer, words)
+from retrieval import (PROMPT_GENERIC, PROMPT_MACHINE, RETIRED, STOP, WORD, anchored, current_page, docs,
+                       focus_words, intent, is_source, missing_qualifier, phrase_in, prefer, words)
 
 
 def norm_repo(s: str) -> str:
@@ -306,6 +306,7 @@ def prompt_pages(v):
     for doc in docs(v, "wiki"):
         if is_source(doc) or str(doc["fm"].get("status", "")) in RETIRED:
             continue
+        doc = current_page(doc)
         fields = doc["fields"]
         title = set(fields["title"] + fields["aliases"])
         head = title.union(fields["summary"], fields["headings"])
