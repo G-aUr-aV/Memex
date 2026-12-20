@@ -222,6 +222,42 @@ def related_forms(word):
     return forms
 
 
+def context_forms(word):
+    """Recognize short past tenses for coverage without changing claim ranking."""
+    return {word + "d"} if re.fullmatch(r"[a-z]{2}e", word) else related_forms(word)
+
+
+def matching_terms(wanted, tokens):
+    """Count each requested word once, including its inflections."""
+    return {w for w in wanted if w in tokens or not context_forms(w).isdisjoint(tokens)}
+
+
+def visible_text(line):
+    """Leave visible link text in place. A citation filename supplies no detail."""
+    def label(m):
+        return " " if (m[4] or "").strip().lower() == "src" else m[4] or m[2]
+    return DESTINATION.sub(" ", LINK.sub(label, line))
+
+
+def visible_words(line):
+    return set(words(visible_text(line)))
+
+
+def sentences(line):
+    return (words(part) for part in re.split(r"[.!?;]\s+", visible_text(line)))
+
+
+def page_words(doc):
+    if "visible" not in doc:
+        visible = visible_words(str(doc["fm"].get("summary", "")))
+        for name in doc["names"]:
+            visible.update(name)
+        for _, line, _ in content_lines(doc, (), headings=True):
+            visible.update(visible_words(line))
+        doc["visible"] = visible
+    return doc["visible"]
+
+
 def detail_present(doc, detail):
     if not detail or term_cover(doc, detail)[0]:
         return True
@@ -236,7 +272,7 @@ def missing_qualifier(query, vocabulary, *, named=False):
     seq = [stem(x.lower()) for x in raw]
     focus = set(focus_words(seq))
     for i, word in enumerate(seq):
-        if word not in focus or word in vocabulary or not related_forms(word).isdisjoint(vocabulary):
+        if word not in focus or word in vocabulary or not context_forms(word).isdisjoint(vocabulary):
             continue
         # Indefinite pronouns between two known words do not form a compound
         # noun. A named product or a missing destination still matters.
@@ -255,6 +291,63 @@ def missing_qualifier(query, vocabulary, *, named=False):
         if raw[i].isupper() or (i and raw[i][0].isupper()) or compound:
             return True
     return False
+
+
+def split_action(doc, seq, focus):
+    """An inflected action on one object cannot establish it on a different object."""
+    # Only bind an explicit verb and modified object ("to paint the blue door").
+    # Two nouns mentioned elsewhere on a page need not be competing objects.
+    for i in range(len(seq) - 4):
+        prep, verb, article, modifier, noun = seq[i:i + 5]
+        if (prep != "to" or article not in ("a", "an", "the")
+                or not {verb, modifier, noun} <= set(focus) - PROMPT_GENERIC):
+            continue
+        forms = context_forms(verb) | {verb}
+        other = False
+        for _, line, heading in content_lines(doc, ()):
+            for prose in sentences(line):
+                if noun not in prose or forms.isdisjoint(set(prose) | visible_words(heading)):
+                    continue
+                if modifier in prose:
+                    return False
+                other = True
+        if other:
+            return True
+    return False
+
+
+def citation_only(doc, focus):
+    """Return terms indexed in citation filenames but absent from visible prose."""
+    visible = page_words(doc)
+    missing = (set(focus) - PROMPT_GENERIC) - visible
+    if not missing:
+        return set()
+    filenames = {w for m in LINK.finditer(doc["body"]) if (m[4] or "").strip().lower() == "src"
+                 for w in words(m[2])}
+    return (missing & filenames) - matching_terms(missing, visible)
+
+
+def qualifies(doc, detail, focus, query):
+    """Apply visible-detail checks per page, never veto a different page's evidence."""
+    if not detail_present(doc, detail):
+        return False
+    if not doc["path"].startswith("wiki/") or is_source(doc):
+        return True
+    visible = page_words(doc)
+    if detail and not matching_terms(detail, visible):
+        return False
+    seq = words(VERSION.sub(" ", query))
+    if split_action(doc, seq, focus):
+        return False
+    # A filename alone cannot supply a modifier. Leave other missing terms
+    # to the normal qualifier checks, including literal identifiers in code.
+    hidden = citation_only(doc, set(focus).intersection(seq))
+    if not hidden:
+        return True
+    if any(a in ("a", "an", "the") and b in hidden and c in focus
+           for a, b, c in zip(seq, seq[1:], seq[2:])):
+        return False
+    return not missing_qualifier(query, set(words(query)) - hidden, named=bool(detail))
 
 
 def anchored(doc, terms):
@@ -410,7 +503,11 @@ def transfer_matches(line, heading, request):
     return False
 
 
-def content_lines(doc, versions, transfer=None):
+def citation_count(line):
+    return sum((m[4] or "").strip().lower() == "src" for m in LINK.finditer(INLINE.sub("", line)))
+
+
+def content_lines(doc, versions, transfer=None, *, headings=False, group=False):
     """Keep claim selection and confidence on the same active, visible statements."""
     skip_level = 0
     heading = ""
@@ -421,13 +518,73 @@ def content_lines(doc, versions, transfer=None):
                 continue
             heading = h[2]
             skip_level = len(h[1]) if norm_heading(heading) in SKIP else 0
-        elif not skip_level:
-            if not transfer:
+            if headings and not skip_level:
                 yield i, line, heading
-                continue
-            for part in cited_statements(line):
-                if transfer_matches(part, heading, transfer):
+        elif not skip_level:
+            # If the first two citations already reach both statements, keep
+            # the context even when the second has additional references.
+            parts = cited_statements(line)
+            if group and not transfer:
+                parts = list(parts)
+                if citation_count(line) <= 2 or (len(parts) == 2 and citation_count(parts[0]) == 1):
+                    yield i, line, heading
+                    continue
+            for part in parts:
+                if not transfer or transfer_matches(part, heading, transfer):
                     yield i, part, heading
+
+
+def cited_matches(doc, focus, query):
+    """Find local support for a partial match without changing literal term counts.
+
+    Reuse the three-word rule from anchored(). An exact phrase can anchor
+    a longer paraphrase. Keep identifiers and coordinated objects local.
+    """
+    if (not doc["path"].startswith("wiki/") or is_source(doc) or str(doc["fm"].get("status")) in RETIRED
+            or requested_versions(query, [(0, doc)]) or not TRANSFER.keys().isdisjoint(focus)):
+        return {}
+    wanted = set(focus) - PROMPT_GENERIC
+    if not wanted:
+        return {}
+    # A broad lookup can use vocabulary across the result set. An additional
+    # claim must stand on this page alone. With an explicit subject, every
+    # substantive detail must be visible here, even if other pages mention it.
+    subject, detail = named_topic(focus, [(0, doc)])
+    visible = page_words(doc)
+    if missing_qualifier(query, visible, named=bool(subject)):
+        return {}
+    if (detail & wanted) - matching_terms(wanted, visible):
+        return {}
+    required = {stem(w.lower()) for i, w in enumerate(WORD.findall(query))
+                if any(c.isdigit() for c in w) or w.isupper() or (i and w[0].isupper())} & set(focus)
+    seq = words(query)
+    required.update(b for a, b in zip(seq, seq[1:]) if a in ("and", "or", "vs") and b in wanted)
+    pairs = {(a, b) for a, b in zip(seq, seq[1:]) if a != b and {a, b} <= wanted}
+    title = set(doc["fields"]["title"])
+    for name in doc["names"]:
+        if focus_words(name) and phrase_in(focus, focus_words(name)):
+            title.update(name)
+    matches = {}
+    # Title and summary can establish the topic of a section. They cannot
+    # supply the three hits required in the statement itself.
+    context = title | visible_words(str(doc["fm"].get("summary", "")))
+    for i, line, heading in content_lines(doc, ()):
+        if not citation_count(line):
+            continue
+        section = visible_words(heading)
+        for prose in sentences(line):
+            tokens = set(prose)
+            hit = matching_terms(wanted, tokens)
+            if not hit - title or not required <= (title | section | tokens):
+                continue
+            complete = set(focus) <= matching_terms(focus, title | tokens)
+            phrase = not pairs.isdisjoint(zip(prose, prose[1:]))
+            anchored_here = phrase or 2 * len(matching_terms(wanted, context | section | tokens)) >= len(wanted)
+            if complete or (len(hit) >= 3 and len(hit - title) >= 2 and anchored_here):
+                key = doc["offset"] + i + 1, line
+                if len(hit) > len(matches.get(key, ())):
+                    matches[key] = hit
+    return matches
 
 
 def unsupported(query, focus, hits, transfer):
@@ -436,6 +593,10 @@ def unsupported(query, focus, hits, transfer):
     """
     if PROMPT_MACHINE.match(query.lstrip()):
         return True
+    # Unreviewed captures can be discovered in default search. Their words
+    # cannot supply an absent qualifier or version for a compiled result.
+    if hits and hits[0][1]["path"].startswith("wiki/"):
+        hits = [hit for hit in hits if not hit[1]["path"].startswith("inbox/")]
     query = COURTESY.sub("", query)
     topic, detail = named_topic(focus, hits)
     if not topic and len(focus) > 1 and not set(focus) - PROMPT_GENERIC:
@@ -631,6 +792,13 @@ def fuse(v: Path, query: str, corpus, hits, cfg, vecs=None):
     return [(round(score[p], 4), by_path[p]) for p in order]
 
 
+def cites_together(candidate, subject, missing):
+    """A cross-reference must connect the subject and missing detail in one statement."""
+    return any(missing.issubset(seq) and any(name and phrase_in(seq, name) for name in subject["names"])
+               for _, line, _ in content_lines(candidate, ()) if citation_count(line)
+               for seq in sentences(line))
+
+
 def search(v: Path, query: str, scope="default", engine=None, *, corpus=None, vecs=None):
     """What `memex search` shows: (terms, hits, partial, note). The engine is `search.engine` in .memex/vault.json
     unless given. "hybrid" fuses rank() with local embeddings and falls back to rank() alone, saying why in note,
@@ -679,10 +847,21 @@ def search(v: Path, query: str, scope="default", engine=None, *, corpus=None, ve
         # A weak winner can be a cross-reference with frequent, scattered
         # mentions. Prefer a corroborated title match already in the top three.
         leading = hits[0][1]
-        contenders = [] if set(focus).intersection(leading["fields"]["title"]) else hits[1:3]
+        topic, detail = named_topic(focus, hits)
+        gap = set()
+        if (topic is leading and detail and leading["path"].startswith("wiki/") and not is_source(leading)
+                and not HISTORY.search(query) and not requested_versions(query, hits)
+                and not requested_transfer(query, detail)):
+            gap = citation_only(leading, detail)
+        contenders = hits[1:3] if gap or not set(focus).intersection(leading["fields"]["title"]) else []
         for i, (_, candidate) in enumerate(contenders, 1):
             if (is_source(candidate) or str(candidate["fm"].get("status")) in RETIRED
-                    or not set(focus).intersection(candidate["fields"]["title"]) or not anchored(candidate, focus)):
+                    or not anchored(candidate, focus)):
+                continue
+            if gap:
+                if not candidate["path"].startswith("wiki/") or not cites_together(candidate, leading, gap):
+                    continue
+            elif not set(focus).intersection(candidate["fields"]["title"]):
                 continue
             trial = [hits[i], *hits[:i], *hits[i + 1:]]
             if not weak(terms, trial, query):
@@ -733,7 +912,9 @@ def weak(terms, hits, query="") -> bool:
     if terms in doc["names"] or (focus and focus in doc["names"]):
         return False
     topic, detail = named_topic(terms, hits)
-    if not detail_present(doc, detail):
+    explicit_history = HISTORY.search(query)
+    valid = detail_present(doc, detail) if explicit_history else qualifies(doc, detail, focus, query)
+    if not valid:
         return True
     found, asked = term_cover(doc, focus or terms)
     transfer = requested_transfer(query, detail)
@@ -745,7 +926,13 @@ def weak(terms, hits, query="") -> bool:
         return not coherent(doc, focus)
     if asked <= 2:
         return 2 * found < asked
-    return (3 * found < 2 * asked and not anchored(doc, focus)) or not coherent(doc, focus)
+    if (3 * found >= 2 * asked or anchored(doc, focus)) and coherent(doc, focus):
+        return False
+    # A partial passage can identify a page only if it singles out the
+    # leader. Briefs may still show evidence from competing candidates.
+    if explicit_history or not cited_matches(doc, focus, query):
+        return True
+    return any(cited_matches(other, focus, query) for _, other in hits[1:3])
 
 
 def snippet(doc, terms, versions=()) -> str:

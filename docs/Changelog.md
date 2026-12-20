@@ -7,6 +7,7 @@ Notable changes to the Memex framework. The format follows [Keep a Changelog](ht
 
 ## Unreleased
 
+- Search and briefs can recover partial matches from active cited sentences. Competing partial matches keep the search warning. Briefs check the displayed source for overlapping details, prefer traceable statements and preserve later citations on crowded lines. Filename matches and unrelated actions on similar objects get stricter checks. An unreviewed inbox capture cannot supply a missing qualifier for a leading wiki result.
 - Git hooks check staged blob IDs and literal filenames, including Unicode, tabs and newlines. Git read failures block the operation. Outgoing pushes require one exact destination and a fresh anonymous access check. An unverifiable remote can be attached for pulls only.
 - The guard checks shell command boundaries, redirects, common wrappers, Git metadata and hook overrides. Claude asks before running Git diff, log and show. Arbitrary scripts still require host isolation.
 - Filing refuses traversal, linked sources and redirected folders. Cooperating writers lock the vault directory. Filing and trash moves require same-filesystem hard links and preserve existing destinations. Relinks and agent settings use synced temporary files and atomic replacement. Setup validates Codex TOML edits where available. Backups serialize creation and prune only matching timestamped bundles.

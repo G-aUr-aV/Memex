@@ -1436,6 +1436,70 @@ class TestWiki(Sandbox):
         self.assertIn("local journal", claims[1]["text"])
         self.assertEqual(claims[1]["sources"][0]["path"], source)
 
+    def test_source_prefers_the_requested_detail_over_a_repeated_name(self):
+        self.note("wiki/learning/concepts/Cedar Mill.md",
+                  "- Cedar Mill supports frost alerts, crop timing and humidity monitoring. [[Weather Manual|src]]\n")
+        self.note("raw/learning/Weather Manual.md", "Cedar Mill supports crop timing and humidity monitoring.\n"
+                  "Frost alerts are optional.\n")
+        claim = self.query("brief", "Cedar Mill frost alerts")["pages"][0]["claims"][0]
+        self.assertEqual(claim["sources"][0]["line"], 2)
+        self.assertNotIn("warning", claim)
+
+    def test_repeating_a_detail_cannot_beat_the_entire_claim(self):
+        self.note("wiki/learning/concepts/Nimbus.md",
+                  "- Nimbus key rotation occurs every month. [[Handbook|src]]\n")
+        self.note("raw/learning/Handbook.md",
+                  "Rotation: see rotation policy.\nNimbus key rotation occurs every month.\n")
+        claim = self.query("brief", "When is Nimbus rotation?")["pages"][0]["claims"][0]
+        self.assertEqual(claim["sources"][0]["line"], 2)
+
+    def test_one_ambiguous_source_term_cannot_displace_the_named_component(self):
+        self.note("wiki/learning/concepts/Rain Gauge.md",
+                  "- Rain Gauge measures rainfall and records readings in the archive. [[Instruments|src]]\n")
+        self.note("raw/learning/Instruments.md", "Rain Gauge measures rainfall and records observations.\n"
+                  "Thermometer readings are visible here.\n")
+        q = "How does Rain Gauge archive readings?"
+        claim = self.query("brief", q)["pages"][0]["claims"][0]
+        self.assertEqual(claim["sources"][0]["line"], 1)
+
+    def test_preserve_both_halves_of_a_cited_explanation_when_they_fit(self):
+        self.note(OTHER, "- Valves stick during winter ([[Survey|src]]). "
+                         "Insulation helps prevent this ([[Handbook|src]]).\n")
+        self.note("raw/learning/Survey.md", "Valves stick during winter.\n")
+        self.note("raw/learning/Handbook.md", "Insulation helps prevent this.\n")
+        claim = self.query("brief", "Why do valves stick?")["pages"][0]["claims"][0]
+        self.assertEqual([s["target"] for s in claim["sources"]], ["Survey", "Handbook"])
+
+    def test_repeated_title_and_one_detail_do_not_suffice_for_a_long_paraphrase(self):
+        self.note("wiki/learning/concepts/Corn Mill.md",
+                  "- Corn Mill offers tours. [[Tour Guide|src]]\n")
+        self.note("raw/learning/Tour Guide.md", "Corn Mill offers tours.\n")
+        q = "How do weekend visitors usually arrange private tours of the Corn Mill?"
+        self.assertTrue(self.query("search", q)[0]["weak"])
+        self.assertFalse(self.query("brief", q)["pages"][0]["claims"])
+
+    def test_ordinary_cited_sentences_keep_their_own_source_and_line(self):
+        self.note(OTHER, "## Notices\n- Logs rotate ([[Storage|src]]). Crops ripen ([[Harvest|src]]). "
+                         "Frost alerts are optional ([[Weather Manual|src]]).\n")
+        for name, body in (("Storage", "Logs rotate."), ("Harvest", "Crops ripen."),
+                           ("Weather Manual", "Frost alerts are optional.")):
+            self.note(f"raw/learning/{name}.md", body)
+        claim = self.query("brief", "Retry Storms frost alerts")["pages"][0]["claims"][0]
+        self.assertEqual(claim["line"], 2)
+        self.assertNotIn("Logs", claim["text"])
+        self.assertEqual([s["target"] for s in claim["sources"]], ["Weather Manual"])
+        self.assertEqual(claim["omitted"], 0)
+
+    def test_missing_sources_do_not_crowd_out_a_traceable_claim(self):
+        self.note(OTHER, "- Frost alerts require a sensor. [[Lost|src]]\n"
+                         "- Frost alerts require a probe. [[Gone|src]]\n"
+                         "- Frost alerts are optional. [[Weather Manual|src]]\n")
+        self.note("raw/learning/Weather Manual.md", "Frost alerts are optional.\n")
+        page = self.query("brief", "Retry Storms frost alerts")["pages"][0]
+        self.assertEqual(page["claims"][0]["sources"][0]["target"], "Weather Manual")
+        self.assertIn("error", page["claims"][1]["sources"][0])
+        self.assertTrue(page["warnings"])
+
     def test_compound_claim_can_show_two_source_lines_within_one_section(self):
         self.note(OTHER, "- The console listens on port 7520. Install the desktop client to access the console. "
                          "[[Operations Guide#Clients|src]]\n")
@@ -1840,6 +1904,20 @@ class TestWiki(Sandbox):
         self.assertTrue(self.query("search", q)[0]["weak"])
         self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]))
 
+    def test_unreviewed_capture_cannot_qualify_a_wiki_hit(self):
+        self.note(OTHER, "- Archive monthly reports and compress old reports. [[Manual|src]]\n")
+        self.note("raw/learning/Manual.md", "Archive monthly reports.\n")
+        q = "Can I archive monthly reports with rsync?"
+        self.assertTrue(self.query("search", q, "--engine", "keyword")[0]["weak"])
+        self.note("inbox/Backup idea.md", "Consider rsync for remote backups.\n")
+        hits = self.query("search", q, "--engine", "keyword")
+        self.assertEqual(hits[0]["path"], OTHER)
+        self.assertTrue(hits[0]["weak"])
+        self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]))
+        capture = self.query("search", "rsync", "--in", "inbox")[0]
+        self.assertTrue(capture["inbox"])
+        self.assertFalse(capture["weak"])
+
     def test_greetings_and_politeness_do_not_change_the_subject_or_hide_an_unsupported_detail(self):
         self.note("wiki/learning/concepts/Beacon.md",
                   "- Beacon sends daily reports through email. [[Beacon Docs|src]]\n")
@@ -1853,6 +1931,185 @@ class TestWiki(Sandbox):
                   "Does Beacon send daily reports from Signal please?"):
             self.assertTrue(self.query("search", q)[0]["weak"], q)
             self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]), q)
+
+    def test_visible_detail_is_required_on_a_named_page(self):
+        path = "wiki/learning/concepts/Juniper.md"
+        self.note("raw/learning/Encryption.md", "Juniper rotates logs.\n")
+        for extra in ("", "## Sources\nEncryption\n", "~~Encryption.~~\n", "[Manual](docs/encryption)\n",
+                      "~~~\nEncryption\n~~~\n"):
+            self.note(path, "- Juniper rotates logs. [[Encryption|src]]\n" + extra)
+            self.assertTrue(self.query("search", "Juniper encryption")[0]["weak"], extra)
+            self.assertFalse(self.query("brief", "Juniper encryption")["pages"][0]["claims"], extra)
+        self.note(path, "- Juniper supports [[Topic|encryption]]. [[Encryption|src]]\n")
+        self.assertFalse(self.query("search", "Juniper encryption")[0]["weak"])
+        self.assertTrue(self.query("brief", "Juniper encryption")["pages"][0]["claims"])
+
+    def test_cited_inflection_supports_a_detail_without_inventing_a_literal_hit(self):
+        self.note("wiki/learning/concepts/Juniper.md",
+                  "- Rotating logs every night keeps storage bounded. [[Maintenance|src]]\n")
+        self.note("raw/learning/Maintenance.md", "Rotating logs every night keeps storage bounded.\n")
+        for q in ("Juniper rotate", "What does Juniper rotate?"):
+            result = self.query("brief", q)
+            self.assertEqual(result["coverage"], "partial")
+            page = result["pages"][0]
+            self.assertEqual((page["matched"], page["asked"]), (1, 2))
+            self.assertEqual(page["claims"][0]["sources"][0]["line"], 1)
+            self.assertFalse(self.query("search", q)[0]["weak"])
+
+    def test_short_verbs_keep_their_final_e_before_past_tense_d(self):
+        self.note("wiki/learning/concepts/Pottery.md", "- A ruler was used to size each tile. "
+                  "The team aged the clay indoors. [[Workshop|src]]\n")
+        self.note("raw/learning/Workshop.md", "The team aged the clay indoors.\n")
+        q = "Where did the team choose to age the clay?"
+        self.assertFalse(self.query("search", q)[0]["weak"])
+        self.assertTrue(self.query("brief", q)["pages"][0]["claims"])
+        other = q.replace("to age", "to air")
+        self.assertTrue(self.query("search", other)[0]["weak"])
+        self.assertFalse(any(p["claims"] for p in self.query("brief", other)["pages"]))
+
+    def test_a_shared_noun_cannot_join_different_objects_across_citations(self):
+        self.note(OTHER, "- Bakers aged the brown flour for four weeks. [[Lab|src]]\n"
+                         "- The white flour was sold yesterday. [[Orders|src]]\n")
+        self.note("raw/learning/Lab.md", "Bakers aged the brown flour for four weeks.\n")
+        self.note("raw/learning/Orders.md", "The white flour was sold yesterday.\n")
+        for kind, missing in (("brown", False), ("white", True)):
+            q = f"How long did the bakers choose to age the {kind} flour?"
+            self.assertEqual(self.query("search", q)[0]["weak"], missing, q)
+            self.assertEqual(any(p["claims"] for p in self.query("brief", q)["pages"]), not missing, q)
+        self.note(OTHER, "- Bakers aged the brown flour for four weeks. [[Lab|src]]\n"
+                         "- Bakers aged the white flour for seven weeks. [[Orders|src]]\n")
+        self.note("raw/learning/Orders.md", "Bakers aged the white flour for seven weeks.\n")
+        self.assertFalse(self.query("search", q)[0]["weak"])
+        self.assertIn("seven", self.query("brief", q)["pages"][0]["claims"][0]["text"])
+
+    def test_partial_source_can_repeat_a_distinctive_answer_phrase(self):
+        q = "Where do snow geese nest during the warmer months of the breeding season?"
+        self.note(OTHER, "- Snow geese nest on rocky islands close to the coast. [[Bird Census|src]]\n")
+        self.note("raw/learning/Bird Census.md", "The birds nest on rocky islands every spring.\n")
+        result = self.query("brief", q)
+        self.assertEqual(result["coverage"], "partial")
+        self.assertIn("rocky islands", result["pages"][0]["claims"][0]["sources"][0]["text"])
+        self.note("raw/learning/Bird Census.md", "They nest nearby. Rocky islands appear on this map.\n")
+        self.assertFalse(self.query("brief", q)["pages"][0]["claims"])
+
+    def test_a_hidden_modifier_does_not_qualify_an_otherwise_strong_match(self):
+        self.note("wiki/learning/concepts/Farm Shop.md",
+                  "- The Farm Shop fills local orders at noon. [[International orders|src]]\n")
+        self.note("raw/learning/International orders.md", "The Farm Shop fills local orders at noon.\n")
+        for subject in ("the Farm Shop", "they"):
+            for modifier, missing in (("local", False), ("international", True)):
+                q = f"When do {subject} fill {modifier} orders?"
+                self.assertEqual(self.query("search", q)[0]["weak"], missing, q)
+                self.assertEqual(any(p["claims"] for p in self.query("brief", q)["pages"]), not missing, q)
+
+    def test_a_hidden_detail_cannot_veto_another_pages_direct_evidence(self):
+        page = "wiki/learning/concepts/Nimbus.md"
+        self.note(page, "- Rotation is green. [[Fuchsia|src]]\n## Timeline\nFuchsia joined in August.\n")
+        self.note(OTHER, "- Nimbus supports Fuchsia today. [[Proof|src]]\n")
+        self.note("raw/learning/Proof.md", "Nimbus supports Fuchsia today.\n")
+        q = "Does Nimbus support Fuchsia?"
+        self.assertFalse(self.query("search", q)[0]["weak"])
+        pages = self.query("brief", q)["pages"]
+        self.assertEqual([p["path"] for p in pages if p["claims"]], [OTHER])
+        self.assertFalse(self.query("search", "Nimbus timeline")[0]["weak"])
+
+    def test_an_unrelated_page_cannot_win_by_hiding_a_detail_in_its_filename(self):
+        page = "wiki/learning/concepts/Glider.md"
+        self.note(page, "- Glider uses linen for the canopy. [[Textiles|src]]\n")
+        self.note("raw/learning/Textiles.md", "Glider uses linen for the canopy.\n")
+        self.note(OTHER, "- Fabric scraps are kept in boxes. [[Glider canopy|src]]\n")
+        self.note("raw/learning/Glider canopy.md", "Fabric scraps are kept in boxes.\n")
+        q = "What fabric does Glider use for the canopy?"
+        result = self.query("brief", q, "--limit", "1")
+        self.assertEqual(result["pages"][0]["path"], page)
+        self.assertIn("linen", result["pages"][0]["claims"][0]["text"])
+
+    def test_partial_passage_cannot_fill_missing_attributes_from_other_pages(self):
+        self.note("wiki/learning/concepts/Maple.md",
+                  "- Maple monitors forest soil moisture. [[Report|src]]\n")
+        self.note("raw/learning/Report.md", "Maple monitors forest soil moisture.\n")
+        self.note(OTHER, "The sensor measures salinity using radar.\n")
+        for q in ("How should we check salinity when interpreting the latest forest soil moisture reading in Maple?",
+                  "How should we check the forest soil moisture reading using radar?"):
+            self.assertTrue(self.query("search", q)[0]["weak"], q)
+            self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]), q)
+
+    def test_two_cited_partial_matches_preserve_search_uncertainty(self):
+        q = "Where do snow geese nest during the warmer months of the breeding season?"
+        for title, place in (("Spring records", "cliffs"), ("Autumn records", "meadows")):
+            sentence = f"Snow geese nest on the {place}."
+            self.note(f"wiki/learning/concepts/{title}.md", f"- {sentence} [[{place}|src]]\n")
+            self.note(f"raw/learning/{place}.md", sentence)
+        self.assertTrue(self.query("search", q)[0]["weak"])
+        self.assertEqual(sum(bool(p["claims"]) for p in self.query("brief", q)["pages"]), 2)
+
+    def test_direct_cited_detail_can_outrank_a_named_page_matching_only_the_filename(self):
+        self.note("wiki/learning/concepts/Sunbird.md",
+                  "- Sunbird sells tickets. [[Sunbird overnight tickets|src]]\n" * 5)
+        self.note(OTHER, "- Sunbird sells overnight tickets online. [[Order book|src]]\n" +
+                  "Unrelated material.\n" * 60)
+        self.note("raw/learning/Order book.md", "Sunbird sells overnight tickets online.\n")
+        q = "Does Sunbird sell overnight tickets?"
+        hit = self.query("search", q, "--engine", "keyword")[0]
+        self.assertFalse(hit["weak"])
+        self.assertEqual(hit["path"], OTHER)
+        self.note(OTHER, "- Another company sells overnight tickets. [[Order book|src]]\n"
+                         "- Sunbird sells day tickets. [[Order book|src]]\n" +
+                         "Unrelated material.\n" * 60)
+        self.assertTrue(self.query("search", q, "--engine", "keyword")[0]["weak"])
+
+    def test_nearby_terms_in_a_cited_passage_must_survive_the_crop(self):
+        page = "wiki/learning/concepts/Field Guide.md"
+        q = "Where do snow geese nest during the warmer months of the breeding season?"
+        self.note(page, "- Snow geese migrate. " + ("Other birds rest. " * 35) +
+                  "Storks nest near the river. [[Field Report|src]]\n")
+        self.note("raw/learning/Field Report.md", "Snow geese migrate. Storks nest near the river.\n")
+        self.assertTrue(self.query("search", q)[0]["weak"])
+        self.assertFalse(self.query("brief", q)["pages"][0]["claims"])
+
+    def test_distinctive_phrase_inside_a_long_question_needs_corroboration(self):
+        self.note(OTHER, "- Snow geese nest along the river. [[Field Report|src]]\n")
+        self.note("raw/learning/Field Report.md", "Snow geese nest along the river.\n")
+        q = "Where do snow geese nest during the warmer months of the breeding season?"
+        self.assertFalse(self.query("search", q)[0]["weak"])
+        claim = self.query("brief", q)["pages"][0]["claims"][0]
+        self.assertIn("river", claim["sources"][0]["text"])
+        for wrong in ("snow geese and swans", "snow mountain geese", "snow geese from Oslo"):
+            gap = q.replace("snow geese", wrong)
+            self.assertTrue(self.query("search", gap)[0]["weak"], gap)
+            self.assertFalse(any(p["claims"] for p in self.query("brief", gap)["pages"]), gap)
+
+    def test_cited_passage_can_ground_a_conversational_question(self):
+        path = "wiki/learning/concepts/Field Guide.md"
+        q = "What should we check first when deciding how best to protect the orchard from severe frost damage?"
+        self.note(path, "- Protect orchards from frost damage with fleece. [[Plant Manual|src]]\n")
+        self.note("raw/learning/Plant Manual.md", "Fleece protects orchards from frost damage.\n")
+        self.assertFalse(self.query("search", q)[0]["weak"])
+        result = self.query("brief", q)
+        self.assertEqual(result["coverage"], "partial")
+        self.assertEqual(result["pages"][0]["claims"][0]["sources"][0]["line"], 1)
+        self.assertTrue(result["pages"][0]["warnings"])
+        for qualifier in (" using sprinklers", " with Quartz", " in 2045", " with v8.4"):
+            unsupported = q[:-1] + qualifier + "?"
+            self.assertTrue(self.query("search", unsupported)[0]["weak"], qualifier)
+            self.assertFalse(any(p["claims"] for p in self.query("brief", unsupported)["pages"]), qualifier)
+        # Only prose on the cited statement can supply the overlap.
+        for text in ("Protect orchards.\nAvoid frost damage.",
+                     "Protect crops ([[Plant Manual|src]]). Orchards thrive ([[Plant Manual|src]]). "
+                     "Frost damage is rare.",
+                     "Use fleece. [[Protect orchards frost damage|src]]"):
+            self.note(path, text + " [[Plant Manual|src]]\n")
+            self.assertTrue(self.query("search", q)[0]["weak"], text)
+            self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]), text)
+
+    def test_recovered_passage_needs_a_matching_source_excerpt(self):
+        self.note(OTHER, "- Protect orchards from frost damage with fleece. [[Plant Manual|src]]\n")
+        q = "What should we check first when deciding how best to protect the orchard from severe frost damage?"
+        for source in ("Only use fleece with gloves.", "Fleece can protect your hands."):
+            self.note("raw/learning/Plant Manual.md", source)
+            result = self.query("brief", q)
+            self.assertEqual(result["coverage"], "weak")
+            self.assertFalse(any(p["claims"] for p in result["pages"]))
 
     def test_a_named_project_is_not_evidence_for_an_absent_feature(self):
         page = "wiki/learning/concepts/Garden Atlas.md"
