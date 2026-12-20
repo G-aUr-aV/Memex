@@ -7,6 +7,9 @@ Notable changes to the Memex framework. The format follows [Keep a Changelog](ht
 
 ## Unreleased
 
+- Routine context switches no longer trigger a decision reminder. Explicit standing choices still qualify and retrospective review retains broader leads.
+- Search and briefs now check the requested transfer and its target together. Separate mentions of a design format and a general export feature no longer justify a cited answer.
+- Benchmark comparisons flag changes to the searchable wiki and inbox while retaining every per-question check and compatibility with earlier snapshots.
 - Follow interactive Claude Code and Codex sessions through recall, later reads, capture receipts, source filing and wiki citations. Audit follows Codex commands across wrapper calls and later polls. It reports retry outcomes and possible missed decisions within a session.
 - Added row-level benchmark comparisons, named suites, prompt recall, evidence phrases, no-answer checks and an optional local hybrid run. The terminal lists affected TSV lines. Trends require the same questions. Existing two- and three-column files still work.
 - Improved ranking for natural questions, aliases and specific details. Prompt recall recognizes explicit repository references, supported partial names and workflows linked to requested tools. Briefs surface complementary excerpts and measurements, flag indirect evidence and withhold claims on weak matches. Hooks suppress generic and machine turns and can point to pending project captures without showing their contents.

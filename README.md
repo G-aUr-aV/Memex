@@ -236,7 +236,7 @@ sequenceDiagram
   two relevant compiled pages and suppresses pages already shown in that session. It can recognize
   a repository by its full handle or root link. A subagent's report gets no suggestions. Codex requires review
   of new hook definitions in `/hooks`. Setup preserves that trust boundary.
-- **Decisions during work.** A brief, direct choice or standing constraint can prompt the agent to check for a missing fact even after it has seen the project page. The reminder is fixed text. It neither copies the prompt nor saves a note. It respects disabled prompts, disabled harvest and excluded folders.
+- **Decisions during work.** A brief, direct choice or standing constraint can prompt the agent to check for a missing fact even after it has seen the project page. Routine switches between branches or topics stay quiet. The reminder is fixed text. It neither copies the prompt nor saves a note. It respects disabled prompts, disabled harvest and excluded folders.
 - **Capture while the evidence is available.** Before finishing, the agent checks each settled topic for a decision, correction or lasting constraint. It searches first and adds only the missing detail. A successful `memex capture` prints an inbox path. The default project follows the Git root even from a subfolder.
 - **`/harvest`** reviews the ledger later. Digests keep the initial goal and the most recent turns, with redaction before clipping. Only a single-turn session with receipts for every detected capture qualifies for `--skip-captured`. A resumed thread returns to the queue. IDs expand as needed to distinguish sessions started together.
 
@@ -255,7 +255,7 @@ memex audit --benchmark-only --json > "$baseline"
 memex audit --benchmark-only --compare "$baseline"
 ```
 
-The summary points to TSV lines that warrant review. Store baseline files privately outside the framework. Benchmark mode skips transcript access and writes. It works offline by default. Add `--hybrid` to both comparison commands to include the local model and require it to respond.
+The summary points to TSV lines that warrant review. If the searchable wiki or inbox changed, compare both code versions on the same snapshot before attributing a score change to the code. Store baseline files privately outside the framework. Benchmark mode skips transcript access and writes. It works offline by default. Add `--hybrid` to both comparison commands to include the local model and require it to respond.
 
 Settings live in `.memex/vault.json` (`recall`, `harvest`, `backup`, `search`).
 

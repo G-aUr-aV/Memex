@@ -5,7 +5,7 @@ from pathlib import Path
 
 import memexlib as ml
 from markdown_notes import HEADING, INLINE, prose
-from memexlib import LINK, as_list, frontmatter, iter_files, rel
+from memexlib import LINK, as_list, frontmatter, iter_files, norm_heading, rel
 
 SCOPES = {"default": ["wiki", "inbox"], "wiki": ["wiki"], "inbox": ["inbox"], "raw": ["raw"], "journal": ["journal"],
           "notes": ["notes"], "all": ["wiki", "raw", "journal", "notes", "inbox", "outputs"]}
@@ -84,6 +84,7 @@ FRAMING = BACKGROUND | QUESTION | set(words(
 
 COURTESY = re.compile(r"^\s*(?:(?:hello|hey|hi|please)[\s,.!]+)+|[\s,]+please[.!?]*\s*$", re.I)
 NEGATIVE_AUX = set("isn aren wasn weren don doesn didn haven hasn hadn won wouldn shouldn couldn can mustn".split())
+QUESTION_AUX = set(words("do does did can"))
 
 
 def subject_query(query, corpus):
@@ -135,6 +136,10 @@ merge merged pull build built version branch repository repo release test tested
 def focus_words(seq):
     """Filter conversational framing for coverage and intent, without changing duplicate detection."""
     # Keep the original text in the keyword index and exact-name checks.
+    # In "which ... does X provide?" the closing verb asks for the answer.
+    if (len(seq) > 3 and seq[0] in {"what", "which"} and seq[-1] in {"offer", "provide", "support", "allow"}
+            and not QUESTION_AUX.isdisjoint(seq[1:-1])):
+        seq = seq[:-1]
     # A conditional question should not require the page to say "happens if".
     if len(seq) > 3 and seq[0] == "what":
         start = 2 if seq[1] in ("would", "will", "could") else 1
@@ -246,7 +251,10 @@ def anchored(doc, terms):
     return False
 
 
-OPPOSITES = {"import": "export", "export": "import", "upload": "download", "download": "upload"}
+TRANSFER = {form: verb for verb in ("import", "export", "upload", "download")
+            for form in (verb, verb + "ed", verb + "ing")}
+DESTINATION = re.compile(r"\]\([^)\n]*\)|https?://\S+", re.I)
+SKIP = {"timeline", "sources", "connections", "related", "references"}
 VERSION = re.compile(r"(?<![\w.$/])v?(\d+(?:\.\d+){1,2})(?!\w|\.\d)", re.I)
 
 
@@ -321,31 +329,81 @@ def summary_for(summary, versions):
     return "" if releases and not version_matches(versions, releases) else summary
 
 
-def reverse_only(doc, detail):
-    """Finding a format in an export instruction and an unrelated import elsewhere
-    on the page does not establish that the format can be imported.
+def requested_transfer(query, detail):
+    """Extract a single named operation and its argument, in either word order.
+    An open question about formats or a comparison need not specify a target.
     """
-    for action in detail.intersection(OPPOSITES):
-        inverse = OPPOSITES[action]
-        objects = detail - PROMPT_GENERIC - {action, inverse}
-        if not objects or inverse in detail:
+    if not detail.intersection(TRANSFER):
+        return None
+    seq = [w for w in words(VERSION.sub(" ", query)) if w not in {"a", "an", "the", "be"}]
+    positions = [i for i, w in enumerate(seq) if w in detail and w in TRANSFER]
+    objects = (detail.intersection(seq) - TRANSFER.keys() - PROMPT_GENERIC
+               - {"support", "allow", "format", "possible", "available"})
+    if len(positions) != 1 or not objects:
+        return None
+    # Prefer an explicit destination over a nearby noun ("export charts as X").
+    # Only bind arguments next to the operation or its preposition. A verb
+    # later in "which export formats does the tool provide?" is not a format.
+    i = positions[0]
+    targets = {b for a, b in zip(seq[i:], seq[i + 1:]) if a in {"to", "as", "into", "from", "in"} and b in objects}
+    if not targets:
+        targets = objects.intersection(seq[max(0, i - 1):i + 2])
+    if targets:
+        return TRANSFER[seq[i]], targets
+    return None
+
+
+CLAUSE = re.compile(r"[.;!?](?:\s|$)|\b(?:but|whereas|while)\b|\band\s+(?=(?:we|they|it|the|you|i)\b)", re.I)
+COORDINATION = re.compile(r",|\b(?:and|or)\b", re.I)
+
+
+def transfer_matches(line, heading, request):
+    """A reference name, unrelated sentence or opposite operation is not evidence."""
+    action, targets = request
+    visible = DESTINATION.sub(" ", LINK.sub(" ", line))
+    # A dedicated operation heading can govern a list of supported formats.
+    section = set(words(heading)) - {"format", "supported"}
+    for clause in CLAUSE.split(visible):
+        tokens = words(clause)
+        if not targets.issubset(tokens):
             continue
-        forward, reverse = set(), set()
-        for line in [str(doc["fm"].get("summary", "")), *doc["body"].splitlines()]:
-            if "~~" in line:
-                continue
-            for part in re.split(r"[.;!?]\s+", LINK.sub("", line)):
-                ws = set(words(part))
-                if action in ws or ws.intersection(related_forms(action)):
-                    forward.update(objects & ws)
-                if inverse in ws or ws.intersection(related_forms(inverse)):
-                    reverse.update(objects & ws)
-        if reverse - forward:
+        actions = {TRANSFER[w] for w in tokens if w in TRANSFER}
+        if actions == {action} or (not actions and section == {action}):
             return True
+        # Adjacent verbs can share an object ("import and export maps").
+        verbs = [w for w in tokens if w not in {"and", "or"}]
+        if action in actions and any(a in TRANSFER and b in TRANSFER for a, b in zip(verbs, verbs[1:])):
+            return True
+        # Split lists only when there are competing actions. A comma can
+        # separate a condition from its consequence or two supported formats.
+        for part in COORDINATION.split(clause):
+            terms = set(words(part))
+            if targets <= terms and {TRANSFER[w] for w in terms if w in TRANSFER} == {action}:
+                return True
     return False
 
 
-def unsupported(query, focus, hits):
+def content_lines(doc, versions, transfer=None):
+    """Keep claim selection and confidence on the same active, visible statements."""
+    skip_level = 0
+    heading = ""
+    for i, line in scoped_lines(doc, versions):
+        h = HEADING.match(line)
+        if h:
+            if skip_level and len(h[1]) > skip_level:
+                continue
+            heading = h[2]
+            skip_level = len(h[1]) if norm_heading(heading) in SKIP else 0
+        elif not skip_level:
+            if not transfer:
+                yield i, line, heading
+                continue
+            for part in cited_statements(line):
+                if transfer_matches(part, heading, transfer):
+                    yield i, part, heading
+
+
+def unsupported(query, focus, hits, transfer):
     """A generic follow-up or a missing qualifier cannot support a confident answer.
     A mention in an unrelated raw source cannot qualify a compiled page.
     """
@@ -372,7 +430,7 @@ def unsupported(query, focus, hits):
     raw = WORD.findall(query)
     seq = [stem(x.lower()) for x in raw]
     if topic and detail:
-        if reverse_only(topic, detail):
+        if transfer and not any(content_lines(topic, versions, transfer)):
             return True
         # Require the subject and an explicit product or format on the same page.
         qualifiers = {word for i, word in enumerate(seq) if i and raw[i][0].isupper()}
@@ -396,6 +454,10 @@ def unsupported(query, focus, hits):
     # Avoid matching a long, generic follow-up on incidental repetition.
     if not topic and len(focus) >= 4 and len((set(focus) & vocab) - PROMPT_GENERIC) < 2:
         return True
+    if transfer:
+        # The statement check already established the action, including
+        # inflections. A capability question need not repeat "support".
+        vocab.update(w for w in detail if w in TRANSFER or w in {"support", "allow"})
     return missing_qualifier(query, vocab, named=bool(topic))
 
 
@@ -629,12 +691,15 @@ def weak(terms, hits, query="") -> bool:
     focus = focus_words(terms)
     if terms in doc["names"] or (focus and focus in doc["names"]):
         return False
-    _, detail = named_topic(terms, hits)
+    topic, detail = named_topic(terms, hits)
     if not detail_present(doc, detail):
         return True
     found, asked = term_cover(doc, focus or terms)
-    if query and unsupported(query, focus, hits):
+    transfer = requested_transfer(query, detail)
+    if query and unsupported(query, focus, hits, transfer):
         return True
+    if transfer and topic is doc and not is_source(doc):
+        return False
     if found == asked:
         return not coherent(doc, focus)
     if asked <= 2:

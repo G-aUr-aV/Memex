@@ -250,15 +250,23 @@ COMMITMENT = (
     r"i (?:would )?prefer|i (?:chose|choose)|from now on|going forward|(?:always|never) (?:use|keep)"
     r"|keep (?:[\w-]+ ){0,5}(?:private|local-only|offline|read-only)"
     r"|(?:do not|don['’]t|never) (?:publish|disclose|share|expose|upload)"
-    r"|let['’]s (?:go with|switch|choose)")
+    r"|let['’]s (?:go with|choose)")
 DECISION_CUE = re.compile(
     rf"\b(?:{COMMITMENT}"
-    r"|as (?:my|our|the) default|switch (?:back )?to|across (?:all |my )?projects|keep using"
+    r"|as (?:my|our|the) default|let['’]s switch|switch (?:back )?to|across (?:all |my )?projects|keep using"
     r"|let['’]s use|remember (?:this|that|my))\b", re.I)
 
 # Reviewing past sessions can tolerate leads. Interrupting a live turn needs
 # stronger evidence, such as a direct choice at the start of a sentence.
-DIRECT_CHOICE = re.compile(rf"(?:^|[.!]\s+)(?:(?:ok(?:ay)?|yes|please)[, ]+)?(?:{COMMITMENT})\b", re.I)
+# Switching context is routine. Look for a standing scope, identity change
+# or explicit replacement in the same sentence, without guessing branch names.
+LASTING_SWITCH = (
+    r"let['’]s switch\b[^.!?]*\b(?:permanently|going forward|from now on|by default|"
+    r"as (?:my|our|the) (?:default|standard)|across (?:all |my |our )?projects|"
+    r"(?:branding|brand identity)(?=[,.!]|$)|and (?:remove|retire|replace|drop) "
+    r"(?:the |our )?(?:old|previous|existing|fork|copy))")
+DIRECT_CHOICE = re.compile(
+    rf"(?:^|[.!]\s+)(?:(?:ok(?:ay)?|yes|please)[, ]+)?(?:{COMMITMENT}|{LASTING_SWITCH})\b", re.I)
 SKIP_CHOICE = re.compile(
     r"\b(?:off[- ]the[- ]record|for now|this time|just for|only for|temporary|temporarily|maybe|unless|if|"
     r"for this (?:run|task|session|example|demo|test)|"

@@ -6,7 +6,7 @@ import statistics
 import time
 from typing import NamedTuple
 
-from brief import DESTINATION, brief
+from brief import brief
 from knowledge import Wiki
 import memexlib as ml
 import recall
@@ -103,7 +103,7 @@ def contains_evidence(claim, expected, *, source_only=False):
     passages = sources if source_only else [claim["text"], *sources]
     needle = retrieval.words(expected)
     # Bare links and aliased citations can both leak an answer from a filename.
-    return any(retrieval.phrase_in(retrieval.words(DESTINATION.sub(" ", ml.LINK.sub(" ", s))), needle)
+    return any(retrieval.phrase_in(retrieval.words(retrieval.DESTINATION.sub(" ", ml.LINK.sub(" ", s))), needle)
                for s in passages)
 
 
@@ -159,6 +159,12 @@ def bench(v: Path, benchmark_only=False, suite=None, hybrid=False):
         for grade, other in zip(grades, extra):
             grade.update({"hybrid_" + key: value for key, value in other.items()})
     if benchmark_only:
+        # Separate wiki and inbox drift from edits to the questions. Hash the
+        # already loaded inputs in path order, independent of ranking or engine.
+        digest = hashlib.sha256()
+        for doc in sorted(corpus, key=lambda d: d["path"]):
+            digest.update(json.dumps([doc["path"], doc["fm"], doc["body"]], sort_keys=True).encode())
+        result["corpus"] = digest.hexdigest()
         result["cases"] = [{"line": c.line, "key": k, "checks": g} for c, k, g in zip(rows, keys, grades)]
     return result
 

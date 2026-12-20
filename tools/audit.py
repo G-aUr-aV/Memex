@@ -541,20 +541,26 @@ def main(argv=None):
     if a.benchmark_only:
         if a.since or a.until or a.days is not None or a.lookups or a.report or a.record:
             ap.error("--benchmark-only accepts only --json, --suite, --hybrid and --compare")
+        lost = []
         try:
             result = bench(v, benchmark_only=True, suite=a.suite, hybrid=a.hybrid)
             if not result and (a.suite or a.compare or a.hybrid):
                 ap.error("no benchmark cases selected")
-            lost = compare(json.loads(a.compare.read_text(encoding="utf-8")), result) if a.compare else []
+            if a.compare:
+                baseline = json.loads(a.compare.read_text(encoding="utf-8"))
+                lost = compare(baseline, result)
+                result["regressions"] = lost
+                if "corpus" in baseline:
+                    result["corpus_changed"] = baseline["corpus"] != result["corpus"]
         except (ValueError, OSError) as e:
             ap.error(clean(str(e)))
-        if a.compare:
-            result["regressions"] = lost
         if a.json:
             print(json.dumps(result, indent=2))
         elif result:
             print("\n".join([*benchmark_lines(result), *review_lines(result)]))
             if a.compare:
+                if result.get("corpus_changed"):
+                    print("Search corpus changed. Compare both versions on the same wiki and inbox to isolate code changes.")
                 print(f"{len(lost)} case(s) regressed or missing", *lost, sep="\n")
         else:
             print("No benchmark rows in meta/audit/search-benchmark.tsv")
