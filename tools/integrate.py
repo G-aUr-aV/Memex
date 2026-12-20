@@ -72,13 +72,13 @@ def load_state():
 
 
 def save_state(state):
-    STATE.parent.mkdir(parents=True, exist_ok=True)
-    STATE.write_text(json.dumps(state, indent=2) + "\n")
+    write(STATE, json.dumps(state, indent=2) + "\n")
 
 
 def write(path: Path, text: str):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
+    # Preserve links to the owner's dotfiles. A dangling link needs manual repair.
+    ml.write_atomic(path.resolve(strict=True) if path.is_symlink() else path, text)
 
 
 def set_block(path, begin, end, body):
@@ -230,6 +230,55 @@ def toml_str(s):
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def valid_toml(cp: Path, text: str) -> bool:
+    try:
+        import tomllib
+    except ImportError:  # Python 3.9 and 3.10
+        return True
+    try:
+        tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        notes.append(f"{cp}: the automatic edit wouldn't parse ({exc}). Left it unchanged.")
+        return False
+    return True
+
+
+def workspace_root(text, path, *, remove=False):
+    """Edit only the workspace table. Use the same subset of TOML on install and removal."""
+    q = toml_str(path)
+    table = re.search(r"(?ms)^\[sandbox_workspace_write\][ \t]*(?:\n|\Z)(.*?)(?=^\[|\Z)", text)
+    if not table:
+        if remove:
+            return text
+        return text.rstrip("\n") + f"\n\n[sandbox_workspace_write]\nwritable_roots = [{q}]\n"
+    body = table[1]
+    # Preserve commas within strings and single-quoted strings owned by the user.
+    item = r"""(?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*')"""
+    array = rf"\[[ \t]*((?:{item}[ \t]*(?:,[ \t]*{item}[ \t]*)*,?)?)[ \t]*\]"
+    match = re.search(rf"(?m)^[ \t]*writable_roots[ \t]*=[ \t]*{array}[ \t]*$\n?", body)
+    if match:
+        roots = re.findall(item, match[1])
+        if remove:
+            if q not in roots:
+                return text
+            roots.remove(q)
+        elif q in roots or f"'{path}'" in roots:
+            return text
+        else:
+            roots.append(q)
+        line = f"writable_roots = [{', '.join(roots)}]\n" if roots else ""
+        body = body[:match.start()] + line + body[match.end():]
+    elif remove:
+        return text
+    elif "writable_roots" in body:
+        notes.append(f"Add {q} to Codex writable_roots by hand. Setup left the custom array unchanged.")
+        return text
+    else:
+        body = f"writable_roots = [{q}]\n" + body
+    replacement = "[sandbox_workspace_write]\n" + body if body.strip() else ""
+    return text[:table.start()] + replacement + text[table.end():]
+
+
 def codex_drop(path: str) -> bool:
     """Remove what codex_config() added for path: its [projects."…"] trust entry and its writable root."""
     cp = HOME / ".codex" / "config.toml"
@@ -237,17 +286,16 @@ def codex_drop(path: str) -> bool:
     q = toml_str(path)
     if q not in text:
         return False
-    new = re.sub(r"(?m)^\[projects\." + re.escape(q) + r"\]\n(?:trust_level = \"trusted\"\n?)?(?=\[|\Z|\n)", "", text)
-    m = re.search(r"(?m)^writable_roots\s*=\s*\[(.*)\]\s*$", new)
-    if m and q in m.group(1):
-        items = [i.strip() for i in m.group(1).split(",") if i.strip() and i.strip() != q]
-        new = new[:m.start()] + f"writable_roots = [{', '.join(items)}]" + new[m.end():]
-    new = re.sub(r"(?m)^\[sandbox_workspace_write\]\nwritable_roots = \[\]\n?", "", new)
-    new = re.sub(r"\n{3,}", "\n\n", new).strip("\n")
+    # Removing the header of a nonempty table would silently reassign the owner's keys.
+    new = re.sub(r"(?m)^\[projects\." + re.escape(q) + r"\]\ntrust_level = \"trusted\"[ \t]*$(?:\n(?=\s*(?:\[|\Z))|\Z)",
+                 "", text)
+    new = workspace_root(new, path, remove=True)
     if q in new:
         notes.append(f"{cp}: remove {q} from it by hand (it's in a form setup didn't write).")
-    if new:
-        write(cp, new + "\n")
+    if new == text or not valid_toml(cp, new):
+        return False
+    if new.strip():
+        write(cp, new.rstrip("\n") + "\n")
     else:
         cp.unlink()
     return True
@@ -265,39 +313,12 @@ def codex_config(remove=False, old=None):
         notes.append(f"{cp} sets sandbox_workspace_write with dotted or inline keys; add {toml_str(V)} to its "
                      "writable_roots by hand.")
         return
-    original, changed = text, False
+    original = text
     if f"projects.{toml_str(V)}" not in text:
         text = text.rstrip("\n") + f"\n\n[projects.{toml_str(V)}]\ntrust_level = \"trusted\"\n"
-        changed = True
-    m = re.search(r"(?m)^\[sandbox_workspace_write\]\s*$", text)
-    if not m:
-        text = text.rstrip("\n") + f"\n\n[sandbox_workspace_write]\nwritable_roots = [{toml_str(V)}]\n"
-        changed = True
-    else:
-        nxt = re.search(r"(?m)^\[", text[m.end():])
-        end = m.end() + (nxt.start() if nxt else len(text) - m.end())
-        section = text[m.end():end]
-        wr = re.search(r"(?m)^writable_roots\s*=\s*\[(.*)\]\s*$", section)
-        if not wr and "writable_roots" not in section:
-            text = text[:m.end()] + f"\nwritable_roots = [{toml_str(V)}]" + text[m.end():]
-            changed = True
-        elif wr and toml_str(V) not in wr.group(1):
-            inner = wr.group(1).strip()
-            line = f"writable_roots = [{inner + ', ' if inner else ''}{toml_str(V)}]"
-            text = text[:m.end()] + section[:wr.start()] + line + section[wr.end():] + text[end:]
-            changed = True
-        elif not wr:
-            notes.append(f"{cp}: add {toml_str(V)} to writable_roots under [sandbox_workspace_write] by hand "
-                         "(it spans several lines, so it was left alone).")
-    if changed:
-        try:
-            import tomllib  # Python 3.11+: refuse to write a config Codex couldn't parse
-            tomllib.loads(text)
-        except ImportError:
-            pass
-        except Exception as e:
-            notes.append(f"{cp}: the automatic edit wouldn't parse ({e}); left it unchanged. Add the vault to "
-                         "writable_roots and trust it by hand.")
+    text = workspace_root(text, V)
+    if text != original:
+        if not valid_toml(cp, text):
             return
         if original:
             write(cp.with_name("config.toml.memex-backup"), original)
@@ -393,6 +414,12 @@ def main():
     ap.add_argument("--agents", default="auto", help="auto (default), all, none, or a list like claude,codex")
     ap.add_argument("--remove", action="store_true", help="undo what a previous run added")
     a = ap.parse_args()
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    with ml.locked(STATE.parent):
+        configure(a)
+
+
+def configure(a):
     state = load_state()
     try:
         use_vault()

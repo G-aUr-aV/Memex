@@ -9,7 +9,7 @@ on another machine):
   - the pre-push hook allows pushes only to that URL, only through `memex push` (MEMEX_PUSH=1), and only when
     the outgoing changes pass the secret scan;
   - `memex commit` pushes after every commit, and every vault session pulls when it starts;
-  - a repository anyone can read without logging in is refused, and re-checked at most once a day.
+  - every outgoing push needs an anonymous access check. Public and inconclusive results block the push.
 A pull that conflicts never leaves the vault half-merged: it's rolled back and reported, and
 `memex pull --merge` starts a merge that an agent resolves and `memex commit` finishes.
 """
@@ -20,6 +20,7 @@ import re
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import memexlib as ml  # noqa: E402
@@ -27,8 +28,6 @@ from memexlib import VaultError  # noqa: E402
 
 STATUS = Path(".memex") / "remote.json"
 FETCH_TIMEOUT, PUSH_TIMEOUT, CHECK_TIMEOUT = 15, 60, 15
-OFFLINE = re.compile(r"could not resolve|failed to connect|timed out|network is unreachable|connection refused|"
-                     r"no route to host|ssl|operation not permitted", re.I)
 SCP = re.compile(r"^(?:[^@/\s]+@)?([^:/\s]+):(?!//)(.+)$")  # git@github.com:owner/repo.git
 
 
@@ -94,14 +93,24 @@ def check_url(url: str) -> str:
 
 
 def https_form(url: str):
-    """The anonymous https URL of a hosted repository, or None for a local path."""
+    """Use the actual HTTPS endpoint or a known host's standard SSH-to-HTTPS mapping."""
     if is_local(url):
         return None
-    m = re.match(r"^(?:ssh|git|https?)://(?:[^@/]+@)?([^/:]+)(?::\d+)?/(.+)$", url, re.I) or SCP.match(url)
+    if url.startswith("https://"):
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            return None
+        if parsed.hostname and not parsed.username and parsed.path and not parsed.query and not parsed.fragment:
+            return url
+        return None
+    m = re.fullmatch(r"(?:ssh://git@([^/:]+)(?::22)?/|git@([^/:]+):)([\w.-]+(?:/[\w.-]+)+)", url)
     if not m:
         return None
-    host, path = m.group(1), m.group(2).strip("/")
-    return f"https://{host.lower()}/{path}"
+    host = (m[1] or m[2]).lower()
+    if host in ("github.com", "gitlab.com", "bitbucket.org") and not {".", ".."} & set(m[3].split("/")):
+        return f"https://{host}/{m[3]}"
+    return None
 
 
 def same_repo(a: str, b: str) -> bool:
@@ -110,23 +119,34 @@ def same_repo(a: str, b: str) -> bool:
         u = (u or "").strip()
         h = https_form(u)
         if h is None:
-            return os.path.realpath(os.path.expanduser(u[7:] if u.startswith("file://") else u)).rstrip("/")
+            if is_local(u):
+                return os.path.realpath(os.path.expanduser(u[7:] if u.startswith("file://") else u)).rstrip("/")
+            return u
         return re.sub(r"\.git$", "", h.rstrip("/")).lower()
     return bool(a and b) and key(a) == key(b)
 
 
 def visibility(url: str) -> str:
-    """'public' if anyone can read the repository without credentials, 'private' if not, 'local' for a path on
-    this machine, 'unknown' if it couldn't be checked (offline, or a host without https)."""
+    """Only an explicit authentication challenge counts as a denial of anonymous access."""
+    if is_local(url):
+        return "local"
     h = https_form(url)
     if h is None:
-        return "local"
-    env = ml.git_env({"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "true", "SSH_ASKPASS": "true"})
-    r = ml.git(tempfile.gettempdir(), "-c", "credential.helper=", "-c", "core.askPass=true",
-               "ls-remote", "--heads", h, env=env, timeout=CHECK_TIMEOUT)
+        return "unknown"
+    # Do not inherit insteadOf, auth headers, credential helpers, askpass or ~/.netrc.
+    with tempfile.TemporaryDirectory() as home:
+        env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": home, "LC_ALL": "C",
+               "GIT_TERMINAL_PROMPT": "0", "GIT_CEILING_DIRECTORIES": str(Path(home).resolve().parent),
+               "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        r = ml.git(home, "-c", "http.followRedirects=false", "ls-remote", "--heads", h,
+                   env=env, timeout=CHECK_TIMEOUT)
     if r.returncode == 0:
         return "public"
-    return "unknown" if OFFLINE.search(r.stderr) or r.returncode == 124 else "private"
+    origin = "https://" + urlsplit(h).netloc
+    challenge = f"fatal: could not read Username for '{origin}': terminal prompts disabled"
+    if r.returncode == 128 and r.stderr.rstrip().splitlines()[-1:] == [challenge]:
+        return "private"
+    return "unknown"
 
 
 # ---------- git plumbing ----------
@@ -162,10 +182,22 @@ def conflicted(v: Path):
     return ml.git(v, "diff", "--name-only", "--diff-filter=U").stdout.split("\n")[:-1] or []
 
 
+def check_origin(v: Path, expected: str):
+    """Git expands insteadOf and pushInsteadOf here. Check *all* effective push destinations."""
+    for opts in ((), ("--push",)):
+        r = ml.git(v, "remote", "get-url", *opts, "--all", "origin")
+        if r.returncode or r.stdout.splitlines() != [expected]:
+            raise VaultError("origin must have one fetch URL and one push URL exactly matching the attached "
+                             "remote. Check git remote get-url --all origin and git remote get-url --push --all origin.")
+
+
 def check_remotes(v: Path, cfg=None):
     """Raise unless the vault's git remotes are exactly what the owner attached (or none, when local-only)."""
     cfg = cfg if cfg is not None else settings(v)
-    names = ml.git(v, "remote").stdout.split()
+    remotes = ml.git(v, "remote")
+    if remotes.returncode:
+        raise VaultError("could not verify the vault's git remotes")
+    names = remotes.stdout.split()
     if not cfg:
         if names:
             raise VaultError(f"the vault has git remote(s) {', '.join(names)} that weren't attached with "
@@ -178,11 +210,7 @@ def check_remotes(v: Path, cfg=None):
                          f"({cfg['url']}). Remove them with git remote remove <name>.")
     if "origin" not in names:  # e.g. a vault copied from a backup: restore the recorded remote
         ml.git(v, "remote", "add", "origin", cfg["url"])
-    for url in (ml.git(v, "remote", "get-url", "origin").stdout.strip(),
-                ml.git(v, "remote", "get-url", "--push", "origin").stdout.strip()):
-        if not same_repo(url, cfg["url"]):
-            raise VaultError(f"origin points at {url}, but the remote the owner attached is {cfg['url']}. "
-                             f"Run: git -C \"{v}\" remote set-url origin \"{cfg['url']}\"")
+    check_origin(v, cfg["url"])
 
 
 # ---------- pull / push ----------
@@ -241,28 +269,25 @@ def pull(v: Path, merge=False) -> str:
 
 
 def push(v: Path, retry=True):
-    """Push the vault's commits to the attached remote. Returns a one-line summary, or None when there was
-    nothing to push (or no remote). Never raises for network trouble: commits simply stay local."""
+    """Return a one-line summary, or None if nothing to push. Failure to verify privacy raises VaultError."""
     cfg = settings(v)
     if not cfg:
         return None
     check_remotes(v, cfg)
     if in_progress(v):
         return "push skipped: finish the merge first (resolve the files, then memex commit)"
-    st, branch = load(v), cfg["branch"]
-    checked = st.get("visibility_checked", "")
-    if not checked or checked[:10] < (datetime.date.today() - datetime.timedelta(days=1)).isoformat():
-        vis = visibility(cfg["url"])
-        if vis == "public":
-            save(v, visibility=vis, visibility_checked=now(), last_error="the remote is public")
-            raise VaultError(f"{cfg['url']} can now be read by anyone without logging in, so nothing was pushed. "
-                             "Make the repository private again; commits stay local until then.")
-        if vis != "unknown":
-            save(v, visibility=vis, visibility_checked=now())
+    branch = cfg["branch"]
     if ml.git(v, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}").returncode == 0 and \
             count(v, f"origin/{branch}..HEAD") == 0:
         return None
-    p = ml.git(v, "push", "--quiet", "origin", f"HEAD:refs/heads/{branch}", env=net_env(v, push=True),
+    vis = visibility(cfg["url"])
+    if vis not in ("local", "private"):
+        reason = "the remote is public" if vis == "public" else "could not verify the remote is private"
+        save(v, visibility=vis, visibility_checked=now(), last_error=reason, last_error_at=now())
+        raise VaultError(f"{reason}. Nothing was pushed. Commits stay local until privacy can be verified.")
+    save(v, visibility=vis, visibility_checked=now())
+    p = ml.git(v, "-c", "http.followRedirects=false", "push", "--quiet", "origin",
+               f"HEAD:refs/heads/{branch}", env=net_env(v, push=True),
                timeout=PUSH_TIMEOUT)
     if p.returncode == 0:  # git also moves origin/<branch>, so the next check knows what's pushed
         ml.git(v, "branch", "--quiet", f"--set-upstream-to=origin/{branch}")
@@ -337,8 +362,8 @@ def attach(v: Path, url: str, branch="main", yes=False, unverified=False) -> str
         raise VaultError(f"{url} can be read by anyone without logging in. Make the repository private, then run "
                          "this again. (A Memex vault must never be public.)")
     if vis == "unknown" and not unverified:
-        raise VaultError(f"couldn't check that {url} is private (offline, or the host has no https). Run this again "
-                         "when online, or add --unverified if it's your own server.")
+        raise VaultError(f"couldn't verify that {url} is private. Retry online with the exact HTTPS URL, or use "
+                         "--unverified to attach for pulls only until a privacy check succeeds.")
     if not yes:
         if not sys.stdin.isatty():
             raise VaultError("attaching a remote sends the whole vault there: confirm with --yes")
@@ -347,11 +372,13 @@ def attach(v: Path, url: str, branch="main", yes=False, unverified=False) -> str
             raise VaultError("cancelled")
     if in_progress(v):
         raise VaultError("finish the merge or rebase in progress first")
-    had_origin = ml.git(v, "remote", "get-url", "origin")
+    had_origin = ml.git(v, "config", "--get", "remote.origin.url")
     if had_origin.returncode == 0:
-        ml.git(v, "remote", "set-url", "origin", url)
+        result = ml.git(v, "remote", "set-url", "origin", url)
     else:
-        ml.git(v, "remote", "add", "origin", url)
+        result = ml.git(v, "remote", "add", "origin", url)
+    if result.returncode:
+        raise VaultError("couldn't configure origin")
 
     def undo():
         if had_origin.returncode == 0:
@@ -359,6 +386,11 @@ def attach(v: Path, url: str, branch="main", yes=False, unverified=False) -> str
         else:
             ml.git(v, "remote", "remove", "origin")
 
+    try:
+        check_origin(v, url)
+    except VaultError:
+        undo()
+        raise
     f = ml.git(v, "fetch", "--quiet", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
                env=net_env(v), timeout=FETCH_TIMEOUT * 4)
     if f.returncode and "couldn't find remote ref" not in f.stderr:
@@ -384,6 +416,7 @@ def attach(v: Path, url: str, branch="main", yes=False, unverified=False) -> str
             adopted = True
     save(v, url=url, branch=branch, auto=True if old is None else old["auto"], attached=now(),
          visibility=vis, visibility_checked=now(), conflict=[], last_error="")
+    warning = "; pulls only until privacy can be verified" if vis == "unknown" else ""
     if adopted:
         ml._vault = None
         vaultmod.harden_git(v)
@@ -391,11 +424,13 @@ def attach(v: Path, url: str, branch="main", yes=False, unverified=False) -> str
         msg = f"joined the vault at {url} ({count(v, 'HEAD')} commits)"
         ml.git(v, "branch", "--quiet", f"--set-upstream-to={upstream}")
         save(v, last_pull=now())
-        return msg
+        return msg + warning
     if f.returncode == 0:
         pulled = pull(v)
         if pulled.startswith("CONFLICT"):
-            return f"attached {url}, but {pulled}"
+            return f"attached {url}, but {pulled}{warning}"
+    if warning:
+        return f"attached {url} [{vis}]{warning}"
     pushed = push(v) or "nothing to push"
     return f"attached {url} [{vis}]: {pushed}"
 

@@ -20,13 +20,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from memexlib import DEFAULT_IDENTITY, FRAMEWORK, KNOWLEDGE_DIRS  # noqa: E402
 from secretscan import hits  # noqa: E402
 
-VERB = {"M": "modified", "D": "deleted", "R": "renamed"}
+VERB = {"M": "modified", "D": "deleted", "T": "type changed"}
 CONFLICT = re.compile(r"(?m)^(<{7} |>{7} )")
 SCANNED = (".md", ".txt", ".canvas", ".base", ".json")
 
 
 def git(*args):
-    return subprocess.run(["git", *args], capture_output=True, text=True).stdout
+    r = subprocess.run(["git", *args], capture_output=True)
+    if r.returncode:
+        sys.exit(f"Memex hook blocked — git {args[0]} failed, so the safety check could not finish.")
+    # text=True would normalize carriage returns in paths. Keep the exact Git bytes.
+    return r.stdout.decode("utf-8", errors="surrogateescape")
 
 
 def block(title, items, advice, what="pre-commit: commit"):
@@ -35,29 +39,47 @@ def block(title, items, advice, what="pre-commit: commit"):
     sys.exit(1)
 
 
-def secrets(files):
-    found = []
-    for f in files:
-        if not f.endswith(SCANNED):
+def changes():
+    """One header and one literal path per change. A rename is a deletion and an addition."""
+    raw = git("diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", "--no-ext-diff")
+    fields = raw.split("\0")
+    if fields.pop() or len(fields) % 2:
+        sys.exit("Memex hook blocked — incomplete staged file listing.")
+    pairs = iter(fields)
+    for header, path in zip(pairs, pairs):
+        _, mode, _, oid, status = header.split()
+        yield path, status, mode, oid
+
+
+def scan(staged, check_conflicts=False):
+    found, markers = [], []
+    for path, oid in staged:
+        if not path.lower().endswith(SCANNED):
             continue
-        found += [f"{f}: possible {label}" for label in hits(git("show", f":{f}"))]
-    return found
+        content = git("cat-file", "blob", oid)
+        if check_conflicts and CONFLICT.search(content):
+            markers.append(path)
+        found += [f"{path}: possible {label}" for label in hits(content)]
+    if markers:
+        block("unresolved merge conflicts", markers,
+              "Edit each file: keep both sides' facts, remove the <<<<<<< / ======= / >>>>>>> lines, then commit again.")
+    if found:
+        block("possible secrets", found,
+              "Remove them (store a pointer such as '1Password: <item>'), or use --no-verify if this is a false positive.")
 
 
 def framework():
-    changes = [l.split("\t") for l in git("diff", "--cached", "--raw", "--no-renames").splitlines() if "\t" in l]
-    gitlinks = [c[-1] for c in changes if c[0].split()[1] == "160000"]
+    staged = list(changes())
+    gitlinks = [path for path, _, mode, _ in staged if mode == "160000"]
     if gitlinks:
         block("embedded git repositories (a vault?) staged in the framework", gitlinks,
               "Unstage them (git rm --cached <path>) and add the folder to .git/info/exclude; vaults stay separate.")
-    staged = git("diff", "--cached", "--name-only", "--diff-filter=ACMR").splitlines()
-    knowledge = [f for f in staged if f.split("/", 1)[0] in KNOWLEDGE_DIRS or f.endswith(".memex/vault.json")]
+    files = [(path, oid) for path, status, _, oid in staged if status != "D"]
+    knowledge = [f for f, _ in files if f.split("/", 1)[0] in KNOWLEDGE_DIRS or f.endswith(".memex/vault.json")]
     if knowledge:
         block("knowledge files staged in the framework repo", knowledge,
               "The framework holds no knowledge: unstage them (git rm --cached <file>). Knowledge lives in your vault.")
-    found = secrets([f for f in staged if not f.startswith("tools/")])
-    if found:
-        block("possible secrets", found, "Remove them, or use --no-verify if this is a false positive.")
+    scan((f, oid) for f, oid in files if not f.startswith("tools/"))
 
 
 def ident(var):
@@ -76,26 +98,13 @@ def vault(top: Path):
     if wrong:
         block(f"this vault only takes commits from {want[0]} <{want[1]}>", wrong,
               "Commit with `memex commit \"<op>: <title>\"`, or fix the vault's identity with `memex doctor --fix`.")
-    raw_hits = []
-    for line in git("diff", "--cached", "--name-status", "-M").splitlines():
-        status, *paths = line.split("\t")
-        if status[:1] in "MDR" and paths and paths[0].startswith("raw/"):
-            raw_hits.append(f"{paths[0]} ({VERB[status[0]]})")
+    staged = list(changes())
+    raw_hits = [f"{path} ({VERB.get(status, status)})" for path, status, _, _ in staged
+                if status != "A" and path.startswith("raw/")]
     if raw_hits:
         block("raw/ sources are immutable", raw_hits,
               "Restore them (git restore --staged --worktree <file>) and annotate the wiki source page instead.")
-    staged = git("diff", "--cached", "--name-only", "--diff-filter=ACM").splitlines()
-    markers = [f for f in staged if f.endswith(SCANNED) and CONFLICT.search(git("show", f":{f}"))]
-    if markers:
-        block("unresolved merge conflicts", markers,
-              "Edit each file: keep both sides' facts, remove the <<<<<<< / ======= / >>>>>>> lines, then commit again.")
-    found = secrets(staged)
-    if found:
-        block("possible secrets", found,
-              "Remove them (store a pointer such as '1Password: <item>'), or use --no-verify if this is a false positive.")
-
-
-ZERO = "0" * 40
+    scan(((path, oid) for path, status, _, oid in staged if status != "D"), check_conflicts=True)
 
 
 def pre_push(top: Path, url: str):
@@ -105,19 +114,21 @@ def pre_push(top: Path, url: str):
         block("this vault is local-only, so pushing is disabled", [url or "(no URL)"],
               "Its history stays on this machine. The owner can attach a private remote with `memex remote set <url>`.",
               "pre-push: push")
-    if not remote.same_repo(url, cfg["url"]):
-        block(f"the vault pushes only to the private remote the owner attached ({cfg['url']})", [url],
+    if url != cfg["url"]:
+        block("the vault pushes only to the private remote the owner attached", ["unexpected destination"],
               "Nothing was pushed.", "pre-push: push")
     if os.environ.get("MEMEX_PUSH") != "1":
         block("push the vault with `memex push` (or let `memex commit` do it)", [url],
               "It checks the remote is still private and syncs first.", "pre-push: push")
+    if remote.load(top).get("visibility") not in ("private", "local"):
+        sys.exit("Memex pre-push blocked — no successful remote privacy check.")
     added = []
     for line in sys.stdin.read().splitlines():
         parts = line.split()
         if len(parts) != 4:
-            continue
+            sys.exit("Memex pre-push blocked — could not read the proposed ref update.")
         local_sha = parts[1]
-        if local_sha == ZERO:
+        if not local_sha.strip("0"):
             block("deleting branches on the remote isn't allowed", [parts[2]], "Nothing was pushed.", "pre-push: push")
         log = git("log", "-p", "--no-color", "--format=", local_sha, "--not", "--remotes=origin")
         added += [l[1:] for l in log.splitlines() if l.startswith("+") and not l.startswith("+++")]
@@ -129,7 +140,7 @@ def pre_push(top: Path, url: str):
 
 
 if __name__ == "__main__":
-    top = Path(git("rev-parse", "--show-toplevel").strip() or ".").resolve()
+    top = Path(git("rev-parse", "--show-toplevel").removesuffix("\n")).resolve()
     if sys.argv[1:2] == ["--pre-push"]:
         pre_push(top, sys.argv[3] if len(sys.argv) > 3 else "")
     else:

@@ -4,7 +4,7 @@
 #   bash setup.sh --vault PATH             # use or create the vault at PATH, no prompt
 #   bash setup.sh --agents claude,codex    # only wire these agents (auto, all, none, or a list)
 #   bash setup.sh --remote URL             # sync the vault with your PRIVATE git repo (on a new machine: join it)
-#                 [--unverified]           #   …when its privacy can't be checked (your own server)
+#                 [--unverified]           #   pulls only until the privacy check succeeds
 #   bash setup.sh --remove-agents          # undo the agent wiring
 #   bash setup.sh --uninstall [--delete-vault]   # remove Memex from this machine (see memex uninstall)
 # The framework (this folder) holds code only and is safe to push. The vault is a separate folder with its

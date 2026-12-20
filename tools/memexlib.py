@@ -7,10 +7,13 @@ Memex has two roots, and they never overlap:
              repo, found through $MEMEX_VAULT or "vault" in ~/.config/memex/config.json (written by setup.sh).
              It has no remote unless the owner attaches one private remote (`memex remote set`; see remote.py).
 """
+import contextlib
+import fcntl
 import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -36,7 +39,7 @@ REQUIRED = ("type", "domain", "status", "summary", "created", "updated")
 FACTUAL_TYPES = {"concept", "entity", "person", "project", "system", "decision", "incident", "topic", "area", "source"}
 
 LINK = re.compile(r"(!?)\[\[([^\]\|#\^]*)(#\^?[^\]\|]*)?(?:\|([^\]]*))?\]\]")
-FM = re.compile(r"\A---\n(.*?)\n---\n?", re.S)
+FM = re.compile(r"\A---\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.S)
 
 
 class VaultError(Exception):
@@ -59,17 +62,36 @@ def load_config() -> dict:
 def save_config(cfg: dict):
     p = config_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    write_atomic(p, json.dumps(cfg, indent=2) + "\n")
+
+
+@contextlib.contextmanager
+def locked(directory: Path):
+    """Serialize cooperating writers on the directory itself, independent of TMPDIR."""
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def write_atomic(path: Path, text: str):
-    """Replace a file atomically within its own directory, including in sandboxed vaults."""
+    """Flush before replacement. Keep regular file permissions, default to private for new files."""
     path = Path(path)
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        mode = 0
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                      prefix=".memex-", suffix=".tmp", delete=False) as out:
         tmp = Path(out.name)
         try:
             out.write(text)
+            out.flush()
+            if stat.S_ISREG(mode):
+                os.fchmod(out.fileno(), mode & 0o777)
+            os.fsync(out.fileno())
             out.close()
             os.replace(tmp, path)
         finally:
@@ -337,7 +359,7 @@ def frontmatter(text: str):
     if not m:
         return {}, text
     data, key = {}, None
-    for line in m.group(1).split("\n"):
+    for line in m.group(1).splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         if line.startswith((" ", "\t", "-")) and key is not None:
