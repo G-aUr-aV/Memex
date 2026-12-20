@@ -1035,13 +1035,23 @@ class TestWiki(Sandbox):
         self.assertFalse((self.V / ".memex/shown").exists())
         baseline = self.tmp / "before.json"
         baseline.write_text(json.dumps(result))
-        self.assertEqual(self.memex(*args, "--compare", baseline).returncode, 0)
+        self.assertFalse(self.query(*args, "--compare", baseline)["corpus_changed"])
+        self.note("wiki/learning/sources/Orchid.md", "---\ntype: source\n---\nOrchid care.\n")
+        grown = self.query(*args, "--compare", baseline)
+        self.assertTrue(grown["corpus_changed"])
+        self.assertEqual(grown["regressions"], [])
+        self.assertEqual(grown["case_set"], result["case_set"])
+        self.assertNotIn("Orchid", json.dumps(grown))
         self.note(PAGE, SEED[PAGE].replace("[[2026-09-20 Idempotency Article#Keys|src]]", ""))
         failed = self.memex(*args, "--compare", baseline)
         self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn("Search corpus changed", failed.stdout)
         self.assertIn("lost traced", failed.stdout)
         self.assertNotIn("lost search", failed.stdout)
         self.assertIn("missing or changed", self.memex(*args, "--suite", "new", "--compare", baseline).stdout)
+        del result["corpus"]
+        baseline.write_text(json.dumps(result))
+        self.assertIn("lost traced", self.memex(*args, "--compare", baseline).stdout)
         baseline.write_text("{}")
         self.assertNotEqual(self.memex(*args, "--compare", baseline).returncode, 0)
         self.assertNotEqual(self.memex(*args, "--suite", "typo").returncode, 0)
@@ -1139,7 +1149,8 @@ class TestWiki(Sandbox):
                  "Atlas uploads text reports.", "Download charts in PDF format."]
         self.note(source, "\n".join(facts))
         self.note(page, "\n".join("- " + f + " [[Formats|src]]" for f in facts))
-        for q in ("Can Atlas import a GeoJSON file?", "Does Atlas upload PDF?", "Atlas geojson import"):
+        for q in ("Can Atlas import a GeoJSON file?", "Does Atlas upload PDF?", "Atlas geojson import",
+                  "Can Atlas import GeoJSON routes?"):
             self.assertTrue(self.query("search", q)[0]["weak"], q)
             self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]), q)
         for q in ("Can Atlas export a GeoJSON file?", "Does Atlas download PDF?"):
@@ -1148,6 +1159,75 @@ class TestWiki(Sandbox):
         self.note(page, "- Atlas exports GeoJSON files. [[Formats|src]]\n"
                         "- Atlas imports GeoJSON files. [[Formats|src]]\n")
         self.assertFalse(self.query("search", "Atlas geojson import")[0]["weak"])
+
+    def test_export_needs_local_evidence_as_the_wiki_grows(self):
+        page = "wiki/learning/concepts/Bindery.md"
+        facts = ("- The design proof was a PDF. [[Press|src]]\n"
+                 "- Bindery supports import and export. [[Press|src]]\n")
+        self.note("raw/learning/Press.md", "The proof is a PDF.\nImport and export are enabled.\n")
+        self.note(page, facts)
+        queries = ("Can Bindery export as PDF?", "Bindery pdf export", "Can Bindery export reports to PDF?")
+        for q in queries:
+            self.assertTrue(self.query("search", q)[0]["weak"], q)
+            result = self.query("brief", q)
+            self.assertEqual(result["coverage"], "weak", q)
+            self.assertFalse(any(p["claims"] for p in result["pages"]), q)
+        # A different project and a filename cannot supply the missing relationship.
+        self.note("raw/learning/PDF export.md", "Other printing notes.\n")
+        self.note(OTHER, "- Other tools export PDF. See [[Bindery]]. [[Press|src]]\n")
+        self.note(page, facts + "- Export reports to CSV. [[PDF export|src]]\n")
+        result = self.query("brief", queries[0], "--limit", "1")
+        self.assertEqual(result["pages"][0]["path"], page)
+        self.assertFalse(result["pages"][0]["claims"])
+        # Both an explicit limitation and a supported operation answer the question.
+        for answer in ("Bindery cannot export reports as PDF.", "Reports can be exported to PDF."):
+            self.note("raw/learning/Answer.md", answer + "\n")
+            self.note(page, facts + "- " + answer + " [[Answer|src]]\n")
+            for q in queries:
+                self.assertFalse(self.query("search", q)[0]["weak"], q)
+                claims = self.query("brief", q)["pages"][0]["claims"]
+                self.assertEqual([c["sources"][0]["path"] for c in claims], ["raw/learning/Answer.md"], q)
+
+    def test_transfer_target_stays_with_its_own_action_and_release(self):
+        page = "wiki/learning/concepts/Harbor.md"
+        self.note("raw/learning/Routes.md", "Harbor uploads maps as SVG.\n")
+        self.note(page, "## v1.0\n- Harbor uploads maps as SVG. [[Routes|src]]\n"
+                        "## v2.0\n- Upload maps as TIFF and download SVG. [[Routes|src]]\n"
+                        "- SVG download and TIFF upload. [[Routes|src]]\n"
+                        "- The proof is SVG and we upload maps. [[Routes|src]]\n"
+                        "- The SVG proof is ready. Upload maps here. [[Routes|src]]\n"
+                        "- ~~Upload maps as SVG.~~ [[Routes|src]]\n"
+                        "~~~\nUpload maps as SVG.\n~~~\n")
+        for q in ("Harbor v2.0 SVG upload", "Can Harbor v2.0 upload maps as svg?"):
+            self.assertTrue(self.query("search", q)[0]["weak"], q)
+            self.assertFalse(self.query("brief", q)["pages"][0]["claims"], q)
+        for q in ("Harbor v1.0 SVG upload", "Can Harbor v2.0 upload maps as TIFF?", "Harbor v2.0 SVG download"):
+            self.assertFalse(self.query("search", q)[0]["weak"], q)
+            self.assertTrue(self.query("brief", q)["pages"][0]["claims"], q)
+
+    def test_transfer_paraphrases_headings_lists_and_open_questions(self):
+        page = "wiki/learning/concepts/Bindery.md"
+        self.note("raw/learning/Formats.md", "Charts can be exported to EPS.\nImport AI and DXF.\n")
+        self.note(page, "## v3.1\n### Export formats\n- Charts can be exported to EPS. [[Formats|src]]\n"
+                        "- Import AI and DXF. [[Formats|src]]\n"
+                        "### Downloads\n- TIFF is available. [[Formats|src]]\n")
+        for q, expected in (("What export formats does Bindery v3.1 provide?", "EPS"),
+                            ("Does Bindery support exporting EPS?", "EPS"),
+                            ("Bindery EPS export", "EPS"), ("Bindery DXF import", "DXF"),
+                            ("Can Bindery download TIFF?", "TIFF")):
+            self.assertFalse(self.query("search", q)[0]["weak"], q)
+            result = self.query("brief", q)
+            self.assertTrue(result["pages"][0]["claims"], q)
+            self.assertIn(expected, result["pages"][0]["claims"][0]["text"], q)
+
+    def test_transfer_can_span_a_condition_or_share_an_object(self):
+        self.note("wiki/learning/concepts/Atlas.md",
+                  "- If a download fails, the cache is cleared. [[Storage|src]]\n"
+                  "- Atlas can import and export GPX. [[Storage|src]]\n")
+        self.note("raw/learning/Storage.md", "Clear the cache on download failure.\nImport and export GPX.\n")
+        for q in ("Atlas download cache", "Atlas GPX import", "Atlas GPX export"):
+            self.assertFalse(self.query("search", q)[0]["weak"], q)
+            self.assertTrue(self.query("brief", q)["pages"][0]["claims"], q)
 
     def test_brief_spends_second_slot_on_new_detail_over_repeating_one_source_line(self):
         self.note("wiki/learning/concepts/Bindery.md",
@@ -2077,6 +2157,23 @@ class TestSessions(Sandbox):
             self.assertEqual(self.hook("prompt", {**ask, "prompt": "continue"}, agent).stdout, "")
         self.assertEqual(list((self.V / "inbox").iterdir()), inbox)
         self.assertEqual(self.ledger(), before)
+
+    def test_switching_context_is_quiet_but_standing_choices_still_prompt(self):
+        from sessions import DECISION_CUE, decision_reminder
+        for agent in ("claude", "codex"):
+            ask = {"cwd": str(self.repo), "session_id": "switch-" + agent,
+                   "prompt": "Let’s switch to the staging branch."}
+            self.assertNotIn("Memex reminder", self.hook("prompt", ask, agent).stdout)
+        for q in ("Let's switch topics.", "Okay, let's switch back to main.",
+                  "Let's switch to another project.", "Let's switch back to the Payments API.",
+                  "Let's switch to the default branch.", "Let's switch to the new theme for this test.",
+                  "Let's switch to the release branch and remove the typo.", "Let's switch to the branding branch."):
+            self.assertEqual(decision_reminder(q), "", q)
+        self.assertTrue(DECISION_CUE.search("Let's switch to a different service."))
+        for q in ("Let’s switch to metric units going forward.", "Let's switch to linen as our default.",
+                  "Let's switch back to the original plugin and remove the fork.",
+                  "Let's switch to short names across projects."):
+            self.assertTrue(decision_reminder(q), q)
 
     def test_only_direct_choices_prompt_a_review(self):
         from sessions import decision_reminder
