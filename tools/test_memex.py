@@ -1056,6 +1056,77 @@ class TestWiki(Sandbox):
         self.assertNotEqual(self.memex(*args, "--compare", baseline).returncode, 0)
         self.assertNotEqual(self.memex(*args, "--suite", "typo").returncode, 0)
 
+    def test_holdout_is_separate_blind_and_rejects_reused_questions(self):
+        self.note("meta/audit/search-benchmark.tsv", "Safe retries?\tIdempotency Keys\n")
+        holdout = self.tmp / "private holdout.tsv"
+        holdout.write_text("Idempotency keys\tIdempotency Keys\ttitle\n"
+                           "mysterious marmalade\tHidden page\tdetail\n"
+                           "unheard of recipes\t-\tunknown\n")
+        args = ("audit", "--benchmark-only", "--holdout", holdout)
+        original = self.query("audit", "--benchmark-only")
+        result = self.query(*args)
+        self.assertTrue(result["holdout"])
+        self.assertEqual((result["queries"], result["no_answer"]), (2, 1))
+        self.assertEqual(result["misses"], ["line 2 (rank -)"])
+        for output in (json.dumps(result), self.memex(*args).stdout):
+            self.assertNotIn("marmalade", output)
+            self.assertNotIn("Hidden page", output)
+        self.assertEqual(self.query("audit", "--benchmark-only")["cases"], original["cases"])
+        for opts in (("--suite", "legacy"), ("--strict",), ("--record",)):
+            self.assertNotEqual(self.memex(*args, *opts).returncode, 0)
+        self.assertNotEqual(self.memex("audit", "--holdout", holdout).returncode, 0)
+        for invalid in ("", "SAFE   retries!\t-\tnegative\talternate\n",
+                        "New subject\tA\nNew Subject?\tB\n"):
+            holdout.write_text(invalid)
+            self.assertNotEqual(self.memex(*args).returncode, 0)
+
+    def test_rank_drift_requires_changed_corpus_and_retained_coverage(self):
+        from evaluation import comparison
+
+        def snapshot(checks, corpus):
+            return {"cases": [{"line": 1, "key": "a", "checks": checks}], "corpus": corpus}
+
+        for first, window in (("search1", "search3"), ("hybrid_search1", "hybrid_search3"),
+                              ("brief1", "brief3"), ("prompt1", "prompt2"), ("evidence1", "evidence")):
+            old = snapshot({first: True, window: True, "traced": True}, "original")
+            new = snapshot({first: False, window: True, "traced": True}, "larger")
+            drift = comparison(old, new)
+            self.assertFalse(drift["failed"])
+            self.assertEqual(drift["rank_only"], [f"line 1 lost {first}"])
+            self.assertEqual(drift["regressions"], drift["rank_only"])
+            self.assertTrue(comparison(old, new, strict=True)["failed"])
+            for corpus in ("larger", "", None):
+                self.assertTrue(comparison(dict(old, corpus=corpus), new)["failed"])
+            self.assertTrue(comparison({"cases": old["cases"]}, new)["failed"])
+            new["cases"][0]["checks"][window] = False
+            self.assertTrue(comparison(old, new)["failed"])
+            self.assertEqual(comparison(old, new)["rank_only"], [])
+
+        for check in ("traced", "source_phrase", "confident_hit", "hybrid_confident_hit",
+                      "warned_or_empty", "hybrid_warned_or_empty", "abstained", "quiet"):
+            old = snapshot({check: True, "search1": False}, "original")
+            new = snapshot({check: False, "search1": True}, "larger")
+            result = comparison(old, new)
+            self.assertTrue(result["failed"])
+            self.assertEqual(result["regressions"], [f"line 1 lost {check}"])
+            self.assertEqual(result["improvements"], ["line 1 gained search1"])
+
+    def test_benchmark_reports_first_place_losses_and_strict_enforces_them(self):
+        self.note("meta/audit/search-benchmark.tsv", "jade compass\tIdempotency Keys\n")
+        self.note(PAGE, "jade compass\n")
+        args = ("audit", "--benchmark-only")
+        before = self.query(*args)
+        baseline = self.tmp / "before-growth.json"
+        baseline.write_text(json.dumps(before))
+        self.note("wiki/learning/concepts/Jade Compass.md", "jade compass\n")
+        compare = (*args, "--compare", baseline)
+        after = self.query(*compare)
+        self.assertIn("search1", after["rank_only"][0])
+        self.assertTrue(after["corpus_changed"])
+        self.assertFalse(after["failed"])
+        self.assertIn("rank only", self.memex(*compare).stdout)
+        self.assertEqual(self.memex(*compare, "--strict").returncode, 1)
+
     def test_benchmark_requires_visible_evidence_and_ignores_citation_filenames(self):
         path = "meta/audit/search-benchmark.tsv"
         rows = ("Idempotency keys\tIdempotency Keys\tdetail\tproof\t-\tclients retry safely\n"
@@ -1396,12 +1467,77 @@ class TestWiki(Sandbox):
         self.assertEqual(intent("How should I recover a backup?"), "playbook")
         self.assertEqual(intent("Tests should finish in a minute."), "")
 
+    def test_timeline_does_not_change_current_scores_previews_vectors_or_citations(self):
+        from recall import prompt_matches
+        from retrieval import docs
+        from vectors import page_text
+
+        page = "wiki/learning/concepts/Sparrow.md"
+        before = "## Introduction\nA flight log.\n"
+        after = "## Options\n- Sparrow retains offline maps. [[Flight|src]]\n"
+        self.note(page, before + after)
+        self.note("raw/learning/Flight.md", "Sparrow retains offline maps.\n")
+        self.note(OTHER, "Offline maps also work here.\n")
+        query = "How does Sparrow retain offline maps?"
+
+        def results():
+            rows = self.query("search", query, "--engine", "keyword")
+            doc = next(d for d in docs(self.V, "wiki") if d["path"] == page)
+            return [(r["path"], r["score"], r["snippet"]) for r in rows], page_text(doc, "local")
+
+        expected = results()
+        timeline = ("## Timeline\n### Earlier builds\nHow does Sparrow retain offline maps? Obsolete.\n"
+                    "## Timeline\nA retired sandstone export.\n")
+        self.note(page, before + timeline + after)
+        self.assertEqual(results(), expected)
+        claim = self.query("brief", query)["pages"][0]["claims"][0]
+        self.assertEqual(claim["line"], 9)
+        self.assertIn("retains offline maps", claim["text"])
+        self.assertFalse(self.query("search", "sandstone", "--engine", "keyword"))
+        self.assertFalse(prompt_matches(self.V, "retired sandstone export"))
+        self.assertEqual(self.query("search", "sandstone timeline")[0]["path"], page)
+        self.assertIn("sandstone", self.memex("read", "Sparrow").stdout)
+        self.note(page, "~~~\n## Timeline\n~~~\nA sandstone drawing.\n")
+        self.assertEqual(self.query("search", "sandstone")[0]["path"], page)
+        self.note(RAW, "## Timeline\nchrysanthemum\n")
+        self.assertEqual(self.query("search", "chrysanthemum", "--in", "raw")[0]["path"], RAW)
+
+    def test_question_framing_does_not_vote_or_filter_out_a_subject(self):
+        self.note(OTHER, "How does the spindle operate? " * 4)
+        self.note(PAGE, "Spindle operation. The spindle can operate here.\n")
+
+        def ranking(query):
+            return [(r["title"], r["score"]) for r in self.query("search", query, "--engine", "keyword")]
+
+        expected = ranking("spindle operate")
+        self.assertEqual(len(expected), 2)
+        for q in ("How does the spindle operate?", "Can a spindle operate?", "Where did the spindle operate?"):
+            self.assertEqual(ranking(q), expected, q)
+        self.note(PAGE, "---\naliases: [How Does, How Does the Spindle Operate]\n---\nNothing else.\n")
+        self.assertEqual(ranking("How does")[0][0], "Idempotency Keys")
+        self.assertEqual(ranking("How does the spindle operate?")[0][0], "Idempotency Keys")
+
+    def test_focused_search_keeps_strong_partial_titles_and_drops_stray_words(self):
+        self.note("wiki/learning/concepts/Copper Lake.md", "Copper Lake walking trails.\n" * 3)
+        self.note(OTHER, "Copper Lake walking trails tomorrow.\n" + "Background information.\n" * 80)
+        self.note(PAGE, "Walking only.\n")
+        hits = self.query("search", "Where are Copper Lake walking trails tomorrow?", "--engine", "keyword")
+        self.assertEqual([row["title"] for row in hits], ["Copper Lake", "Retry Storms"])
+
     def test_search_expands_full_question_without_losing_exact_aliases(self):
         self.note(OTHER, "How does the repair journal work?\n")
         self.note("wiki/learning/concepts/Repair Journal.md", "Repair journal work instructions.\n")
         hits = self.query("search", "How does the repair journal work?")
         self.assertIn("Repair Journal", [r["title"] for r in hits])
         self.assertEqual(self.query("search", "Idempotency Key")[0]["title"], "Idempotency Keys")
+
+    def test_literal_error_phrases_keep_negation(self):
+        for folder in ("raw", "wiki"):
+            fault = f"{folder}/learning/Fault.md"
+            self.note(fault, "The device was not found in the store.\n")
+            self.note(f"{folder}/learning/Success.md", "Found found found.\n")
+            hits = self.query("search", "not found", "--in", folder, "--engine", "keyword")
+            self.assertEqual([hit["path"] for hit in hits], [fault])
 
     def test_introductory_requests_preserve_the_name_and_any_requested_detail(self):
         self.note("wiki/learning/concepts/Day Tours.md",
@@ -1633,6 +1769,9 @@ class TestWiki(Sandbox):
         second = "wiki/learning/concepts/Beta.md"
         self.note(first, "quasar observation\n")
         self.note(second, "quasar observation\n")
+        self.note(OTHER, "## Timeline\nSee [[Beta]]\n")
+        self.assertEqual(self.query("brief", "quasar")["pages"][0]["path"], first)
+        self.assertIn("Retry Storms", self.memex("related", "Beta").stdout)
         self.note(OTHER, "[[Beta]]\n")
         self.assertEqual(self.query("brief", "quasar")["pages"][0]["path"], second)
         self.assertEqual(self.query("brief", "Alpha")["pages"][0]["path"], first)

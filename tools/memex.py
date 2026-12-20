@@ -25,7 +25,7 @@
                                               the owner attached a private remote and --local-only was omitted)
   memex ctx <ingest|inbox|auto-inbox|harvest|verify|lint|today|close|weekly>   live context for a skill
   memex index [--check | --vectors] · memex lint [--quick|--report]
-  memex audit --benchmark-only [--suite NAME] [--hybrid] [--compare BASELINE.json] [--json]
+  memex audit --benchmark-only [--suite NAME | --holdout FILE.tsv] [--hybrid] [--compare BASELINE.json [--strict]] [--json]
   memex audit [--days N | --since D --until D] [--json] [--lookups] [--report] [--record]   is Memex earning its
                                               keep? use, retrieval, re-discovery, cost, latency, pipeline health
   memex harvest [--digest ID | --done ID | --skip-trivial | --skip-captured]   sessions recorded at session end

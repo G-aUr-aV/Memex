@@ -20,6 +20,7 @@ import urllib.request
 from pathlib import Path
 
 import memexlib as ml
+from retrieval import current_page
 
 STORE = Path(".memex") / "vectors.json"
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
@@ -92,7 +93,8 @@ def page_text(d, model: str) -> str:
     fm = d["fm"]
     aliases = fm.get("aliases")
     aliases = ", ".join(str(a) for a in aliases) if isinstance(aliases, list) else str(aliases or "")
-    parts = [d["title"], aliases, str(fm.get("summary") or fm.get("why") or ""), d["body"][:BODY_CHARS]]
+    body = current_page(d).get("embedding_body", d["body"])
+    parts = [d["title"], aliases, str(fm.get("summary") or fm.get("why") or ""), body[:BODY_CHARS]]
     return prefixes(model)[1].format(title=d["title"]) + "\n".join(p for p in parts if p.strip())
 
 
@@ -118,7 +120,9 @@ def refresh(v: Path, cfg: dict, docs, inline=None, *, persist=True):
     stale = [p for p in texts if (stored.get(p) or {}).get("h") != hashes[p]]
     if inline is not None and len(stale) > inline:
         raise Unavailable(f"the vector index is out of date ({len(stale)} pages): run `memex index --vectors`")
-    timeout = cfg["timeout"] if inline is not None else BUILD_TIMEOUT
+    # Only interactive search needs a short deadline for a batch of stale
+    # pages. A read-only benchmark may need as long as an index build.
+    timeout = cfg["timeout"] if inline is not None and persist else BUILD_TIMEOUT
     for i in range(0, len(stale), BATCH):
         chunk = stale[i:i + BATCH]
         for p, vec in zip(chunk, embed(cfg, [texts[p] for p in chunk], timeout)):

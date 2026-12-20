@@ -28,10 +28,19 @@ class Case(NamedTuple):
         return hashlib.sha256(json.dumps(self[1:]).encode()).hexdigest()
 
 
-def cases(v, suite=None):
-    path = v / "meta/audit/search-benchmark.tsv"
+def cases(v, suite=None, *, holdout=None):
+    path = holdout if holdout is not None else v / "meta/audit/search-benchmark.tsv"
     if not path.is_file() or path.is_symlink():
+        if holdout is not None:
+            raise ValueError("holdout must be a regular TSV file")
         return
+    # A different suite name or target must not turn a known question into
+    # a new example. Semantic overlap still needs independent human review.
+    def question(text):
+        return tuple(retrieval.WORD.findall(text.casefold()))
+
+    if holdout is not None:
+        known = {question(c.query) for c in cases(v)}
     seen = set()
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip() or line.lstrip().startswith("#"):
@@ -40,6 +49,11 @@ def cases(v, suite=None):
         if len(fields) < 2 or not all(fields[:2]) or len(fields) > 6:
             raise ValueError(f"invalid benchmark row at line {number}, expected 2–6 tab-separated columns")
         query, page, kind, split, prompt, evidence = fields + [""] * (6 - len(fields))
+        if holdout is not None:
+            key = question(query)
+            if not key or key in known:
+                raise ValueError(f"empty or repeated holdout question at line {number} (including benchmark overlap)")
+            known.add(key)
         if evidence and (page == "-" or not retrieval.words(evidence)):
             raise ValueError(f"invalid evidence target on benchmark line {number}")
         case = Case(number, query, page, kind or ("none" if page == "-" else "known"),
@@ -51,7 +65,7 @@ def cases(v, suite=None):
             yield case
 
 
-def engine(v, rows, name, grades, corpus):
+def engine(v, rows, name, grades, corpus, *, blind=False):
     vecs = None
     if name == "hybrid":
         import vectors
@@ -85,7 +99,8 @@ def engine(v, rows, name, grades, corpus):
         hit3 += three
         warned += weak
         if not three:
-            misses.append(redact(f"{case.query!r} → {case.page} (rank {rank or '-'})")[0])
+            label = f"line {case.line}" if blind else redact(f"{case.query!r} → {case.page}")[0]
+            misses.append(f"{label} (rank {rank or '-'})")
     took.sort()
     return {"queries": sum(c.page != "-" for c in rows), "hit1": hit1, "hit3": hit3, "misses": misses,
             "kinds": kinds, "no_answer": sum(c.page == "-" for c in rows), "false_positives": false_pos,
@@ -107,13 +122,17 @@ def contains_evidence(claim, expected, *, source_only=False):
                for s in passages)
 
 
-def bench(v: Path, benchmark_only=False, suite=None, hybrid=False):
-    rows = list(cases(v, suite))
+def bench(v: Path, benchmark_only=False, suite=None, hybrid=False, holdout=None):
+    if holdout is not None and (suite is not None or not benchmark_only):
+        raise ValueError("use --holdout only in benchmark mode without --suite")
+    rows = list(cases(v, suite, holdout=holdout))
     if not rows:
         return None
     grades = [{} for _ in rows]
     corpus = list(retrieval.docs(v, "default"))
-    result = engine(v, rows, "keyword", grades, corpus)
+    result = engine(v, rows, "keyword", grades, corpus, blind=holdout is not None)
+    if holdout is not None:
+        result["holdout"] = True
     keys = [row.key() for row in rows]
     result["case_set"] = hashlib.sha256("".join(sorted(keys)).encode()).hexdigest()
     wiki = Wiki(v)
@@ -153,7 +172,7 @@ def bench(v: Path, benchmark_only=False, suite=None, hybrid=False):
     if hybrid or (not benchmark_only and (ml.feature("search", v)["engine"] == "hybrid"
                                            or (v / ".memex/vectors.json").exists())):
         extra = [{} for _ in rows]
-        result["hybrid"] = engine(v, rows, "hybrid", extra, corpus)
+        result["hybrid"] = engine(v, rows, "hybrid", extra, corpus, blind=holdout is not None)
         if hybrid and "unavailable" in result["hybrid"]:
             raise ValueError("hybrid benchmark unavailable: " + result["hybrid"]["unavailable"])
         for grade, other in zip(grades, extra):
@@ -181,15 +200,25 @@ def review_lines(result):
         yield f"- Review {check} on TSV lines {', '.join(lines[:10])}{more}."
 
 
-def compare(previous, current):
-    """A win elsewhere must never cancel a lost check, removed question or changed target."""
+# Losing first place is a rank change only if the same target is still
+# available within the measured window. All other losses remain failures.
+FALLBACK = {"search1": "search3", "hybrid_search1": "hybrid_search3", "brief1": "brief3",
+            "evidence1": "evidence", "prompt1": "prompt2"}
+
+
+def comparison(previous, current, *, strict=False):
+    """Keep gains and losses independent. Only a changed corpus can soften a rank loss."""
     if not isinstance(previous, dict) or not isinstance(previous.get("cases"), list) or not previous["cases"]:
         raise ValueError("expected a baseline from memex audit --benchmark-only --json")
     lookup = {case["key"]: case for case in current["cases"]}
-    lost = []
+    seen = set()
+    lost, rank_only, gained = [], [], []
     for old in previous["cases"]:
         if not isinstance(old, dict) or not isinstance(old.get("line"), int) or not isinstance(old.get("key"), str):
             raise ValueError("invalid baseline case")
+        if old["key"] in seen:
+            raise ValueError(f"duplicate baseline case on line {old['line']}")
+        seen.add(old["key"])
         new = lookup.get(old["key"])
         if not new:
             lost.append(f"baseline line {old['line']} missing or changed")
@@ -198,7 +227,26 @@ def compare(previous, current):
         if (not isinstance(checks, dict) or checks.keys() != new["checks"].keys()
                 or not all(isinstance(value, bool) for value in checks.values())):
             raise ValueError(f"incompatible checks on baseline line {old['line']}. Use the same --hybrid setting")
-        failed = [key for key, ok in checks.items() if ok and not new["checks"][key]]
+        now = new["checks"]
+        failed = [key for key, ok in checks.items() if ok and not now[key]]
+        improved = [key for key, ok in checks.items() if not ok and now[key]]
         if failed:
             lost.append(f"line {new['line']} lost {', '.join(failed)}")
-    return lost
+            if all(k in FALLBACK and checks.get(FALLBACK[k]) and now.get(FALLBACK[k]) for k in failed):
+                rank_only.append(lost[-1])
+        if improved:
+            gained.append(f"line {new['line']} gained {', '.join(improved)}")
+
+    changes = dict(regressions=lost, rank_only=rank_only, improvements=gained, case_set_changed=seen != lookup.keys())
+    if all(isinstance(r.get("corpus"), str) and r["corpus"] for r in (previous, current)):
+        changes["corpus_changed"] = previous["corpus"] != current["corpus"]
+    # Missing fingerprints, changed questions or an explicit strict run
+    # preserve the original gate, even for first-place movement alone.
+    allow_drift = not strict and not changes["case_set_changed"] and changes.get("corpus_changed", False)
+    changes["failed"] = bool(lost) and (not allow_drift or len(rank_only) < len(lost))
+    return changes
+
+
+def compare(previous, current):
+    """Return every lost check for callers using the original strict comparison."""
+    return comparison(previous, current)["regressions"]
