@@ -6,7 +6,7 @@ import statistics
 import time
 from typing import NamedTuple
 
-from brief import brief
+from brief import DESTINATION, brief
 from knowledge import Wiki
 import memexlib as ml
 import recall
@@ -103,7 +103,8 @@ def contains_evidence(claim, expected, *, source_only=False):
     passages = sources if source_only else [claim["text"], *sources]
     needle = retrieval.words(expected)
     # Bare links and aliased citations can both leak an answer from a filename.
-    return any(retrieval.phrase_in(retrieval.words(ml.LINK.sub(" ", s)), needle) for s in passages)
+    return any(retrieval.phrase_in(retrieval.words(DESTINATION.sub(" ", ml.LINK.sub(" ", s))), needle)
+               for s in passages)
 
 
 def bench(v: Path, benchmark_only=False, suite=None, hybrid=False):

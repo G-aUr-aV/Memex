@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 
 import memexlib as ml
+from markdown_notes import HEADING, INLINE, prose
 from memexlib import LINK, as_list, frontmatter, iter_files, rel
 
 SCOPES = {"default": ["wiki", "inbox"], "wiki": ["wiki"], "inbox": ["inbox"], "raw": ["raw"], "journal": ["journal"],
@@ -82,6 +83,7 @@ FRAMING = BACKGROUND | QUESTION | set(words(
 
 
 COURTESY = re.compile(r"^\s*(?:(?:hello|hey|hi|please)[\s,.!]+)+|[\s,]+please[.!?]*\s*$", re.I)
+NEGATIVE_AUX = set("isn aren wasn weren don doesn didn haven hasn hadn won wouldn shouldn couldn can mustn".split())
 
 
 def subject_query(query, corpus):
@@ -132,7 +134,19 @@ merge merged pull build built version branch repository repo release test tested
 
 def focus_words(seq):
     """Filter conversational framing for coverage and intent, without changing duplicate detection."""
-    return [w for w in seq if w not in STOP and w not in QUESTION]
+    # Keep the original text in the keyword index and exact-name checks.
+    # A conditional question should not require the page to say "happens if".
+    if len(seq) > 3 and seq[0] == "what":
+        start = 2 if seq[1] in ("would", "will", "could") else 1
+        if seq[start] == "happen" and seq[start + 1] in ("if", "when"):
+            seq = seq[start + 2:]
+    # Tokenization splits both "doesn't" and “what’s”. Do not discard a
+    # standalone T or S, which can be a model, keyboard shortcut or variable.
+    ignore = set()
+    for i, (a, b) in enumerate(zip(seq, seq[1:])):
+        if (b == "t" and a in NEGATIVE_AUX) or (b == "s" and a in {"what", "where", "who", "how", "it"}):
+            ignore.update((i, i + 1))
+    return [w for i, w in enumerate(seq) if i not in ignore and w not in STOP and w not in QUESTION]
 
 
 def phrase_in(seq, name) -> bool:
@@ -192,7 +206,10 @@ def missing_qualifier(query, vocabulary, *, named=False):
     for i, word in enumerate(seq):
         if word not in focus or word in vocabulary or not related_forms(word).isdisjoint(vocabulary):
             continue
-        compound = (0 < i < len(seq) - 1 and seq[i - 1] in focus and seq[i + 1] in focus
+        # Indefinite pronouns between two known words do not form a compound
+        # noun. A named product or a missing destination still matters.
+        compound = (not (named and word in {"anything", "something", "everything", "nothing"})
+                    and 0 < i < len(seq) - 1 and seq[i - 1] in focus and seq[i + 1] in focus
                     and seq[i - 1] in vocabulary and seq[i + 1] in vocabulary)
         # For a named subject, a missing object or format can change the
         # answer. Preserve partial matches for unknown connective language.
@@ -230,6 +247,78 @@ def anchored(doc, terms):
 
 
 OPPOSITES = {"import": "export", "export": "import", "upload": "download", "download": "upload"}
+VERSION = re.compile(r"(?<![\w.$/])v?(\d+(?:\.\d+){1,2})(?!\w|\.\d)", re.I)
+
+
+def requested_versions(query, hits):
+    """Keep release identifiers atomic. A decimal measurement need not be a release."""
+    wanted = set()
+    for match in VERSION.finditer(query):
+        prefix = words(query[:match.start()])
+        if (match[0].lower().startswith("v") or match[1].count(".") == 2
+                or (prefix and prefix[-1] in {"release", "version", "build"})
+                or any(prefix[-len(name):] == name for _, doc in hits[:3] for name in doc["names"] if name)
+                or any(match[1] in versions_in(doc["title"]) and phrase_in(words(query), words(doc["title"]))
+                       for _, doc in hits[:3])):
+            wanted.add(match[1])
+    return wanted
+
+
+def versions_in(text):
+    # A filename, a link destination or crossed-out prose cannot establish the release.
+    text = re.sub(r"~~.*?~~|\]\([^)]*\)", " ", LINK.sub(" ", text))
+    return set(VERSION.findall(text))
+
+
+def version_matches(wanted, available):
+    """A series includes its patches. 4.1 does not match 4.10 or 1.4."""
+    return any(v == q or v.startswith(q + ".") for q in wanted for v in available)
+
+
+def cited_statements(line):
+    """Split only after a complete inline citation and sentence boundary.
+    Keep adjacent references together, and leave line offsets to the caller.
+    """
+    start = 0
+    visible = INLINE.sub(lambda m: " " * len(m[0]), line)
+    for link in LINK.finditer(visible):
+        end = re.match(r"\)?[.!?]\s+", line[link.end():])
+        if end and (link[4] or "").strip().lower() == "src":
+            stop = link.end() + end.end()
+            yield line[start:stop].rstrip()
+            start = stop
+    if start < len(line):
+        yield line[start:]
+
+
+def scoped_lines(doc, versions):
+    """Preserve physical line numbers and inherit releases from nested headings.
+    Keep all headings so callers can still track non-content sections.
+    """
+    lines = prose(doc["body"].splitlines())
+    scopes = {0: versions_in(doc["title"])} if versions else {}
+    for i, line in lines:
+        heading = HEADING.match(line)
+        if heading and versions:
+            level = len(heading[1])
+            scopes = {k: v for k, v in scopes.items() if k < level}
+            scopes[level] = versions_in(heading[2]) or scopes[max(scopes)]
+        if heading or (not versions and "~~" not in line):
+            yield i, line
+            continue
+        if line.count("~~") % 2:
+            continue
+        for part in cited_statements(line):
+            # A fully withdrawn sentence may precede its cited replacement.
+            # Keep partial corrections and any old sources out of the excerpt.
+            part = re.sub(r"^\s*(?:[-*+>]\s+)?~~[^~]+[.!?]~~\s+(?=\w)", "", part)
+            if "~~" not in part and (not versions or version_matches(versions, versions_in(part) or scopes[max(scopes)])):
+                yield i, part
+
+
+def summary_for(summary, versions):
+    releases = versions_in(summary) if versions else set()
+    return "" if releases and not version_matches(versions, releases) else summary
 
 
 def reverse_only(doc, detail):
@@ -269,6 +358,17 @@ def unsupported(query, focus, hits):
     current = [d for _, d in hits if not is_source(d) and str(d["fm"].get("status")) not in RETIRED]
     if not current:
         return False
+    versions = requested_versions(query, hits)
+    if versions:
+        subject = topic or current[0]
+        available = versions_in(subject["title"])
+        for _, line in prose(subject["body"].splitlines()):
+            available.update(versions_in(line))
+        if any(not version_matches({q}, available) for q in versions):
+            return True
+        # Version support was checked as a whole. A v prefix on the query
+        # must not make an otherwise supported release look like a missing qualifier.
+        query = VERSION.sub(" ", query)
     raw = WORD.findall(query)
     seq = [stem(x.lower()) for x in raw]
     if topic and detail:
@@ -542,11 +642,27 @@ def weak(terms, hits, query="") -> bool:
     return (3 * found < 2 * asked and not anchored(doc, focus)) or not coherent(doc, focus)
 
 
-def snippet(body: str, terms) -> str:
-    best, score = "", 0
-    for line in body.splitlines():
+def snippet(doc, terms, versions=()) -> str:
+    # A project name can recur in every source filename. Prefer co-located
+    # details in the actual prose. Keep literal code matches in raw notes.
+    wiki = doc["path"].startswith("wiki/")
+    details = set(focus_words(terms)) - set(doc["fields"]["title"]) - PROMPT_GENERIC if wiki and not versions else set()
+    lines = scoped_lines(doc, versions) if wiki or versions else enumerate(doc["body"].splitlines())
+    best, score = "", (False, 0, False, 0)
+    section = set()
+    for _, line in lines:
+        heading = HEADING.match(line)
+        if heading:
+            section = set(words(heading[2])) & details
+            if versions:
+                continue
+        if not line.strip() or line.startswith("---"):
+            continue
         ws = set(words(line))
-        hit = sum(t in ws for t in terms)
-        if hit > score and line.strip() and not line.startswith("---"):
+        matches = details & set(words(LINK.sub("", line))) if details and not heading else set()
+        dedicated = len(section) >= 2 and bool(section & matches)
+        together = len(matches) if len(matches) >= 2 else 0
+        hit = (dedicated, together, bool(together and section & matches), sum(t in ws for t in terms) + bool(versions))
+        if hit > score:
             best, score = line.strip(), hit
     return best[:160]

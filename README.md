@@ -16,7 +16,7 @@ memex impact "Payment Retries"
 memex review
 ```
 
-A brief pairs up to two statements per page with candidate lines from the cited raw or journal section. Open a line to see its neighbors. Impact follows actual citations and declared dependencies. Review flags conflicts, broken evidence and saved answers whose inputs changed. These commands work offline and accept no instructions from source text.
+A brief pairs up to two statements per page with candidate lines from the cited raw or journal section. For a release question, include the project and version. Search previews and briefs check version numbers as a whole, so 4.1 and 4.10 stay distinct. Open a line to see its neighbors. Impact follows actual citations and declared dependencies. Review flags conflicts, broken evidence and saved answers whose inputs changed. These commands work offline and accept no instructions from source text.
 
 **Inside an agent**, use `/ask` to investigate, then `/save` when an answer deserves a permanent page. The saved answer carries a snapshot of its inputs. Its sources stay readable even if you stop using Memex. See [how the retrieval design was chosen](docs/Design%20Rationale.md#what-we-borrowed-and-what-we-left-out).
 

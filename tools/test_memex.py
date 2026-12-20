@@ -1160,6 +1160,83 @@ class TestWiki(Sandbox):
         self.assertEqual({r["line"] for a in answers for r in a["sources"]}, {1, 2})
         self.assertTrue(any("approved proof" in a["text"] for a in answers))
 
+    def test_brief_keeps_version_components_together_in_nested_sections(self):
+        self.note("wiki/learning/concepts/Harbor.md",
+                  "---\ntype: project\nsummary: Harbor 6.10 supports ice alerts.\n---\n"
+                  "## Harbor 6.1 weather alerts\n### Defaults\n"
+                  "- Flood alerts are enabled. [[Release log|src]]\n"
+                  "## Harbor 6.10\n- Harbor 6.10 weather alerts default to ice. [[Release log|src]]\n"
+                  "## Misc\n- In 1.6, weather alerts were disabled. [[Release log|src]]\n")
+        self.note("raw/learning/Release log.md", "Harbor 6.10 weather alerts default to ice.\n"
+                  "Harbor 6.1 flood alerts are enabled.\nIn 1.6, weather alerts were disabled.\n")
+        result = self.query("brief", "What are the default weather alerts in Harbor 6.1?")
+        page = result["pages"][0]
+        self.assertNotIn("6.10", page["summary"])
+        claim, = page["claims"]
+        self.assertIn("Flood alerts", claim["text"])
+        self.assertEqual(claim["sources"][0]["line"], 2)
+        query = "Harbor 6.1 weather alerts"
+        row = self.query("search", query)[0]
+        self.assertFalse(row["weak"])
+        self.assertNotIn("6.10", row["summary"])
+        self.assertIn("Flood alerts", row["snippet"])
+        self.assertNotIn("6.10", self.memex("search", query, "--limit", "1").stdout)
+        # The correct digits in another order, a citation name or a different patch do not suffice.
+        for version in ("6.0", "6.1.3", "10.6"):
+            query = f"Harbor {version} weather alerts"
+            self.assertFalse(any(p["claims"] for p in self.query("brief", query)["pages"]))
+            self.assertTrue(self.query("search", query)[0]["weak"])
+            self.assertEqual(self.query("search", query)[0]["snippet"], "")
+
+    def test_release_number_is_not_a_decimal_or_fenced_example(self):
+        from retrieval import requested_versions
+        self.assertFalse(requested_versions("Was it 1.2 km?", []))
+        self.assertFalse(requested_versions("Ping 127.0.0.1.", []))
+        self.note("wiki/learning/concepts/Stillwater.md",
+                  "## Release notes\n- In 2.5, sand is the default. [[White Paper|src]]\n"
+                  "~~~md\n## 2.6\n- In 2.6 clay is the default.\n~~~\n"
+                  "- ~~2.6 was released~~, corrected in [[White Paper|src]].\n")
+        self.note("raw/learning/White Paper.md", "2.5 defaults to sand.\n")
+        self.assertTrue(self.query("search", "Stillwater 2.6 default")[0]["weak"])
+        self.assertFalse(any(p["claims"] for p in self.query("brief", "Stillwater 2.6 default")["pages"]))
+
+    def test_struck_status_does_not_hide_separately_cited_current_evidence(self):
+        self.note("wiki/learning/concepts/Bramble.md",
+                  "## Bramble 4.3 colours\n"
+                  "- It was ~~unavailable~~ as corrected ([[Status|src]]). "
+                  "Five new swatches replaced the previous set, including teal. ([[Palette|src]])\n"
+                  "- ~~Obsolete~~ violet. [[Status|src]]\n"
+                  "- ~~Old state~~ ([[Status|src]]). Unsupported teal fact.\n"
+                  "- Bramble 4.3 shipped on Friday. [[Status|src]]\n"
+                  "## Deployment\n- Bramble 4.3 shipped on Friday. [[Status|src]]\n"
+                  "## Bramble 4.2\n- The old colours were ochre and slate. [[Old Palette|src]]\n")
+        self.note("raw/learning/Status.md", "Obsolete violet status. Unavailable.\n")
+        self.note("raw/learning/Palette.md", "Five colours shipped including teal.\n")
+        self.note("raw/learning/Old Palette.md", "Old colours were ochre and slate.\n")
+        page = self.query("brief", "Which colours were added in Bramble 4.3?")["pages"][0]
+        claim, = page["claims"]
+        self.assertEqual(claim["line"], 2)
+        self.assertIn("teal", claim["text"])
+        self.assertNotIn("unavailable", claim["text"])
+        self.assertEqual([ref["target"] for ref in claim["sources"]], ["Palette"])
+
+    def test_version_cannot_be_supported_just_by_the_name_of_a_citation(self):
+        self.note("wiki/learning/concepts/Cobble.md", "- Cobble supports invoices. [[Manual 3.2.1|src]]\n")
+        self.note("raw/learning/Manual 3.2.1.md", "Cobble supports invoices.\n")
+        self.assertFalse(any(p["claims"] for p in self.query("brief", "Cobble v3.2.1 invoices")["pages"]))
+
+    def test_version_specific_statements_share_a_line_but_not_sources(self):
+        self.note("wiki/learning/concepts/Fable.md",
+                  "- Fable 3.3 uses a blue icon. ([[Blue|src]]). Fable 3.2 has a red icon. ([[Red|src]]).\n")
+        self.note("raw/learning/Blue.md", "A blue icon ships on Fable 3.3.\n")
+        self.note("raw/learning/Red.md", "A red icon shipped in Fable 3.2.\n")
+        for version, name, wrong in [("3.2", "Red", "blue"), ("3.3", "Blue", "red")]:
+            query = f"Fable {version} icon"
+            claim, = self.query("brief", query)["pages"][0]["claims"]
+            self.assertEqual([s["target"] for s in claim["sources"]], [name])
+            self.assertIn(name.lower(), claim["text"])
+            self.assertNotIn(wrong, self.query("search", query)[0]["snippet"])
+
     def test_quantity_questions_surface_measurements_and_matching_source_lines(self):
         self.note("wiki/learning/concepts/Pine Creek.md",
                   "---\nsummary: The flood gauge peaked at 1,540 millimetres.\n---\n"
@@ -1195,6 +1272,32 @@ class TestWiki(Sandbox):
                   "$ rg 'background refresh' /road-scout/3.0/manual\nPin the desired route before starting.\n")
         claim = self.query("brief", "What can Road Scout 3.0 pin?")["pages"][0]["claims"][0]
         self.assertEqual(claim["sources"][0]["line"], 2)
+
+    def test_source_does_not_get_extra_credit_for_link_destinations_or_commands(self):
+        self.note("wiki/learning/concepts/River Runner.md",
+                  "- River Runner supports tide alerts, launch warnings and channel logs. [[Runner Notes|src]]\n")
+        self.note("raw/learning/Runner Notes.md",
+                  "See [the changes](https://example.org/river-runner-tide-alerts-launch-warnings-channel-logs).\n"
+                  "$ git grep -n 'tide alerts|launch warnings|channel logs' docs\n"
+                  "Tide alerts are opt-in on new installations.\n")
+        claim = self.query("brief", "River Runner tide alerts")["pages"][0]["claims"][0]
+        self.assertEqual(claim["sources"][0]["line"], 3)
+
+    def test_versioned_source_prefers_the_requested_property_over_the_product_name(self):
+        self.note("wiki/learning/concepts/Trail Atlas.md",
+                  "- Trail Atlas 3.1 includes a local renderer, layer filters and CSV export. [[Atlas Code|src]]\n")
+        self.note("raw/learning/Atlas Code.md", "Trail Atlas handles layer filters and CSV export.\n"
+                  "Renderer docs mention Trail Atlas and multiple filters for CSV data.\n"
+                  "const renderer = createRenderer(local); renderer.start();\n")
+        claim = self.query("brief", "What kind of renderer does Trail Atlas 3.1 use?")["pages"][0]["claims"][0]
+        self.assertEqual(claim["sources"][0]["line"], 3)
+
+    def test_evidence_ignores_terms_from_markdown_destinations(self):
+        from evaluation import contains_evidence
+        claim = {"text": "[Manual](https://example.com/guide/fresh-install)",
+                 "sources": [{"line": 1, "text": "See [setup](notes/fresh-install)."}]}
+        self.assertFalse(contains_evidence(claim, "fresh install"))
+        self.assertTrue(contains_evidence(claim, "setup", source_only=True))
 
     def test_excerpt_shows_matching_terms_together_after_an_incidental_mention(self):
         import brief
@@ -1308,6 +1411,66 @@ class TestWiki(Sandbox):
             # question contains extra connective words.
             self.assertFalse(self.query("search", q)[0]["weak"], q)
             self.assertTrue(self.query("brief", q)["pages"][0]["claims"], q)
+
+    def test_grammar_does_not_invent_an_unknown_format_or_hide_one(self):
+        from retrieval import focus_words, words
+        self.assertEqual(focus_words(words("What's left when it doesn’t retry?")), ["left", "retry"])
+        self.assertEqual(focus_words(words("Switch T and S")), ["switch", "t", "s"])
+        self.note("wiki/learning/concepts/Beacon.md",
+                  "- Beacon can export files directly from the archive. [[Handbook|src]]\n")
+        self.note("raw/learning/Handbook.md", "Beacon can export files from the archive.\n")
+        for q in ("Can Beacon export anything from the archive?", "Doesn’t Beacon export files?"):
+            self.assertFalse(self.query("search", q)[0]["weak"], q)
+            self.assertTrue(self.query("brief", q)["pages"][0]["claims"], q)
+        for q in ("Can Beacon export anything from the archive to TIFF?", "Can Beacon export vector files?",
+                  "Doesn't Beacon export files to Signal?"):
+            self.assertTrue(self.query("search", q)[0]["weak"], q)
+            self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]), q)
+
+    def test_conditional_questions_preserve_titles_and_unsupported_details(self):
+        self.note("wiki/learning/concepts/Atlas Viewer.md",
+                  "- Atlas Viewer opens map files read-only. [[Viewer Guide|src]]\n")
+        self.note("raw/learning/Viewer Guide.md", "Atlas Viewer opens map files read-only.\n")
+        self.note(OTHER, "What happens if I try to edit map files?\n" * 6)
+        self.note("wiki/learning/concepts/What Happens When It Rains.md", "A story.\n")
+        title = "What Happens When It Rains"
+        self.assertEqual(self.query("search", title)[0]["title"], title)
+        for prefix in ("What happens if", "What will happen when", "Please, what would happen if"):
+            ask = prefix + " I try to edit map files in Atlas Viewer?"
+            page = self.query("brief", ask)["pages"][0]
+            self.assertEqual(Path(page["path"]).stem, "Atlas Viewer", ask)
+            self.assertIn("read-only", page["claims"][0]["text"])
+            gap = prefix + " I export map files in Atlas Viewer to TIFF?"
+            self.assertTrue(self.query("search", gap)[0]["weak"], gap)
+            self.assertFalse(any(p["claims"] for p in self.query("brief", gap)["pages"]), gap)
+
+    def test_replacement_sentence_in_a_dedicated_section_beats_an_old_cross_reference(self):
+        self.note("wiki/learning/concepts/Lantern.md",
+                  "- The first Lantern adapter used a cable to pair a mobile device with a speaker. [[V1|src]]\n"
+                  "## Pair a mobile device\n"
+                  "- ~~Only a cable works.~~ Press the pairing button on the device. [[V2|src]]\n"
+                  "- ~~Only a cable works.~~ ([[V1|src]]) A button is unverified.\n"
+                  "- ~~The adapter~~ has a pairing button. [[V1|src]]\n")
+        self.note("raw/learning/V1.md", "Pair the mobile device with the speaker using a cable.\n")
+        self.note("raw/learning/V2.md", "Press the pairing button on the device.\n")
+        q = "How do I pair a mobile device with the Lantern speaker?"
+        preview = self.query("search", q)[0]["snippet"]
+        self.assertIn("pairing button", preview)
+        self.assertNotIn("cable", preview)
+        page = self.query("brief", q)["pages"][0]
+        claim = page["claims"][0]
+        self.assertEqual(claim["line"], 3)
+        self.assertIn("pairing button", claim["text"])
+        self.assertNotIn("cable", claim["text"])
+        self.assertEqual([ref["target"] for ref in claim["sources"]], ["V2"])
+        self.assertTrue(all(c["line"] in (1, 3) for c in page["claims"]))
+
+    def test_preview_prefers_a_pair_of_details_in_prose_over_a_citation_filename(self):
+        self.note("wiki/learning/concepts/Lagoon.md",
+                  "- Lagoon status. [[How can I keep Lagoon parcel labels secure|src]]\n"
+                  "- Print parcel labels using the offline template. [[Print settings|src]]\n")
+        result = self.query("search", "How can I print Lagoon parcel labels?")
+        self.assertIn("offline template", result[0]["snippet"])
 
     def test_secondary_claims_stay_on_topic_unless_comparing_projects(self):
         self.note("wiki/learning/concepts/Cloud Studio.md",

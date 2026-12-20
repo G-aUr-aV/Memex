@@ -4,11 +4,11 @@ import math
 import re
 from typing import NamedTuple
 
-from markdown_notes import HEADING, prose
+from markdown_notes import HEADING, INLINE
 from memexlib import LINK, norm_heading
-from retrieval import (RETIRED, STOP, WORD, anchored, coherent, detail_present, focus_words, fold_covered, intent,
-                       named_topic, phrase_in, prefer, rank, related_forms, stem, subject_query, term_cover,
-                       unsupported, words)
+from retrieval import (PROMPT_GENERIC, RETIRED, STOP, VERSION, WORD, anchored, coherent, detail_present,
+                       focus_words, fold_covered, intent, named_topic, phrase_in, prefer, rank, related_forms,
+                       requested_versions, scoped_lines, stem, subject_query, summary_for, term_cover, unsupported, words)
 from secretscan import redact
 
 SKIP = {"timeline", "sources", "connections", "related", "references"}
@@ -19,6 +19,11 @@ COUNT = {name: str(i) for i, name in enumerate(
     "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
     "fifteen sixteen seventeen eighteen nineteen twenty".split())}
 CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])")
+CHANGE_REQUEST = {"added", "new", "changed", "change", "update", "updated", "introduced"}
+CHANGE_ACTION = {"added", "changed", "replaced", "removed", "introduced", "enabled", "disabled",
+                 "deprecated", "switched", "fixed", "updated"}
+LOOKUP_COMMAND = re.compile(r"^\s*(?:\$|(?:git\s+(?:-C\s+\S+\s+)?)?(?:rg|grep|find)\b)")
+DESTINATION = re.compile(r"\]\([^)\n]*\)|https?://\S+", re.I)
 
 
 def amounts(text):
@@ -66,17 +71,30 @@ def excerpt(line, size=320, focus=()):
     return ("…" if start else "") + safe[start:end] + ("…" if end < len(safe) else "")
 
 
-def claims(wiki, doc, focus, quantitative=False):
+def claims(wiki, doc, focus, quantitative=False, versions=()):
     """Group multiple citations on a claim. Exclude lists of references and historical edits."""
     terms = set(focus)
+    # An alias may share a noun with the requested action. Remove only the
+    # longest contiguous name, never every alias assembled from scattered words.
+    names = (focus_words(name) for name in doc["names"])
+    subject = max((name for name in names if name and phrase_in(focus, name)), key=len, default=[])
+    detail = terms - set(subject)
+    requested = detail - PROMPT_GENERIC - CHANGE_REQUEST - {"were"} if versions else set()
+    related = requested.union(*(related_forms(w) for w in requested))
+    # If a detail appears elsewhere on the page, do not substitute a different
+    # release. For a paraphrase with no literal match, retain a versioned lead
+    # with the usual indirect-evidence warning.
+    located = related.intersection(doc["fields"]["body"]) if versions else set()
+    changes = bool(versions and detail & CHANGE_REQUEST)
     edges = defaultdict(list)
     for edge in wiki.out[doc["path"]]:
         if edge.line and (edge.kind == "citation" or edge.path.startswith(("raw/", "journal/"))):
             edges[edge.line].append(edge)
     rows = []
+    focused_sections = set()
     skip_level = 0
     heading = ""
-    for i, line in prose(doc["body"].splitlines()):
+    for i, line in scoped_lines(doc, versions):
         h = HEADING.match(line)
         if h:
             if skip_level and len(h[1]) > skip_level:
@@ -85,21 +103,33 @@ def claims(wiki, doc, focus, quantitative=False):
             skip_level = len(h[1]) if norm_heading(heading) in SKIP else 0
             continue
         number = doc["offset"] + i + 1
-        if skip_level or number not in edges or "~~" in line:
+        if skip_level or number not in edges:
             continue
-        cited = {edge.target for edge in edges[number]}
+        # A physical line may contain several separately cited statements.
+        # Never borrow a source from the other side of a correction or release.
+        links = {(m[2].rstrip("\\").strip(), (m[3] or "")[1:].rstrip("\\"))
+                 for m in LINK.finditer(INLINE.sub("", line))}
+        refs = [e for e in edges[number] if (e.target, e.heading) in links]
+        if not refs:
+            continue
+        cited = {edge.target for edge in refs}
         claim = LINK.sub(lambda m: "" if m[2].rstrip("\\").strip() in cited else m[4] or m[2], line)
         tokens = set(words(claim)) - STOP
         if not tokens:
             continue
-        score = len(tokens & terms) * 2 + len(set(words(heading)) & terms)
-        rows.append((score, number, line, tokens, edges[number]))
-    # A claim answering the requested detail outranks a passage that just repeats the page name.
-    # An alias may share a noun with the requested action. Remove only the
-    # longest contiguous name, never every alias assembled from scattered words.
-    names = (focus_words(name) for name in doc["names"])
-    subject = max((name for name in names if name and phrase_in(focus, name)), key=len, default=[])
-    detail = terms - set(subject)
+        context = set(words(heading)) & terms
+        # A dedicated section can answer a procedural question more directly
+        # than a long historical paragraph mentioning the same tools in passing.
+        section_terms = (context & detail) - PROMPT_GENERIC
+        if len(section_terms) >= 2 and section_terms & tokens:
+            focused_sections.add((number, line))
+        if located and not tokens & related:
+            # A release heading supplies the topic for a list of changes.
+            # A publication date or build number alone cannot answer a detail.
+            if not (context & requested and changes and tokens & CHANGE_ACTION):
+                continue
+        score = len(tokens & terms) * 2 + len(context) + bool(versions)
+        rows.append((score, number, line, tokens, refs))
     phrase = [word for word in focus if word in detail]
     variants = {w: related_forms(w) for w in detail}
 
@@ -118,7 +148,8 @@ def claims(wiki, doc, focus, quantitative=False):
         prose_words = words(LINK.sub("", row[2]))
         defines = len(detail) == 1 and any(w in detail and verb in ("is", "are", "mean")
                                             for w, verb in zip(prose_words, prose_words[1:]))
-        return (-(len(hit) + bool(values)), not defines, not bool(summary_values & values),
+        return (changes and not (row[3] & CHANGE_ACTION), row[1:3] not in focused_sections, -(len(hit) + bool(values)),
+                not defines, not bool(summary_values & values),
                 not has_phrase(row), -row[0], row[1])
 
     rows.sort(key=priority)
@@ -178,7 +209,7 @@ def complement_line(lines, candidates, covered, parts):
         identifiers = {w for w in WORD.findall(part) if len(w) > 1 and (w[0].isupper() or w.isnumeric())}
         for i, overlap in candidates:
             extra = overlap & missing
-            if len(extra) < 2 or re.match(r"^\s*(?:\$|rg|grep|find)\s", lines[i]):
+            if len(extra) < 2 or LOOKUP_COMMAND.match(lines[i]):
                 continue
             names = identifiers.intersection(WORD.findall(lines[i]))
             named_extra = {stem(w.lower()) for w in names} & extra
@@ -205,9 +236,10 @@ def source_lines(wiki, edge, request):
     for i, line in enumerate(lines):
         if HEADING.match(line):
             continue
-        line_words = set(words(line))
-        if values and CAMEL.search(line):
-            line_words.update(words(CAMEL.sub(" ", line)))
+        text = DESTINATION.sub(" ", line)
+        line_words = set(words(text))
+        if values and CAMEL.search(text):
+            line_words.update(words(CAMEL.sub(" ", text)))
         overlap = line_words & (tokens | actions)
         if len(overlap) < 2 and not overlap & terms:
             continue
@@ -221,8 +253,12 @@ def source_lines(wiki, edge, request):
     def relevance(candidate):
         i, overlap = candidate
         # Match the sentence being asked about in a multi-sentence claim.
-        return (bool(values and values & amounts(lines[i])), len(overlap & actions),
-                len(overlap & focus), len(overlap) + len(overlap & terms))
+        # A repeated request term distinguishes a focused passage from a
+        # passing mention. Cap its contribution at one tie-break.
+        direct = overlap & focus
+        repeated = bool(direct) and sum(w in direct for w in words(DESTINATION.sub(" ", lines[i]))) > len(direct)
+        return (not LOOKUP_COMMAND.match(lines[i]), bool(values and values & amounts(lines[i])), len(overlap & actions),
+                len(direct), repeated, len(overlap) + len(overlap & terms))
 
     first, covered = max(candidates, key=relevance)
     refs = [show(first, covered)]
@@ -232,16 +268,18 @@ def source_lines(wiki, edge, request):
     return refs
 
 
-def evidence(wiki, doc, focus, named, quantitative=False):
+def evidence(wiki, doc, focus, named, quantitative=False, versions=()):
     """Prefer a cited line discussing the requested detail. Bound source scans on long pages."""
     wanted = set(focus)
     focused = wanted - set(doc["fields"]["title"])
     topics = focused or wanted
     topics = topics.union(*(related_forms(w) for w in topics))
+    if versions and wanted & CHANGE_REQUEST:
+        topics.update(CHANGE_ACTION)
     direct, indirect = [], []
     seen = set()
     scanned = 0
-    for score, number, line, tokens, edges in claims(wiki, doc, focus, quantitative):
+    for score, number, line, tokens, edges in claims(wiki, doc, focus, quantitative, versions):
         if not named:
             # A long page can contain every word, scattered across unrelated claims.
             if len(wanted) >= 3 and not wanted.intersection(doc["fields"]["title"]) and score < 3:
@@ -255,6 +293,10 @@ def evidence(wiki, doc, focus, named, quantitative=False):
         claim = LINK.sub("", line).strip(" ()")
         parts = re.split(r"[.!?;]\s", claim)
         focus_span = source_focus(parts, focused, set(doc["fields"]["title"])) if not named else set()
+        if versions and not focus_span:
+            # A page title and a build number recur throughout a release log.
+            # Prefer a line about the requested property over those shared words.
+            focus_span = (topics & tokens) - PROMPT_GENERIC
         values = amounts(claim) if quantitative else set()
         if values:
             focus_span = {w for part in parts if amounts(part) for w in words(part) if w in focused}
@@ -343,6 +385,10 @@ def brief(wiki, query, limit):
     if not hits:
         return result
     topic, detail = named_topic(focus, hits)
+    versions = requested_versions(query, hits)
+    # The release has already limited eligible statements. Isolated digits
+    # elsewhere on the page must not outweigh the actual question.
+    subject = focus_words(words(VERSION.sub(" ", query))) if versions else focus
 
     def quality(doc):
         if unknown or not detail_present(doc, detail):
@@ -355,7 +401,8 @@ def brief(wiki, query, limit):
         strength = quality(doc)
         claims = []
         if strength != "weak":
-            claims = evidence(wiki, doc, focus, names_page(doc, query_words, focus), bool(QUANTITY.search(query)))
+            claims = evidence(wiki, doc, subject, names_page(doc, query_words, focus),
+                              bool(QUANTITY.search(query)), versions)
             if claims and not dedicated_page(doc, topic, focus):
                 # Broad pages can mention many projects. Linking to a subject
                 # elsewhere on the page cannot qualify this specific claim.
@@ -366,7 +413,7 @@ def brief(wiki, query, limit):
             result["coverage"] = strength
         path, fm = doc["path"], doc["fm"]
         found, asked = term_cover(doc, terms)
-        page = {"path": path, "summary": excerpt(str(fm.get("summary", ""))),
+        page = {"path": path, "summary": excerpt(summary_for(str(fm.get("summary", "")), versions)),
                 "updated": fm.get("updated", ""), "confidence": fm.get("confidence", ""),
                 "matched": found, "asked": asked, "warnings": [], "claims": claims}
         result["pages"].append(page)
