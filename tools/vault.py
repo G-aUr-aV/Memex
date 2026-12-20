@@ -20,7 +20,6 @@ A vault holds three kinds of files:
 import argparse
 import contextlib
 import datetime
-import fcntl
 import hashlib
 import json
 import os
@@ -29,12 +28,11 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import memexlib as ml  # noqa: E402
-from memexlib import FRAMEWORK as FW, MARKER, VERSION, VaultError  # noqa: E402
+from memexlib import FRAMEWORK as FW, MARKER, VERSION, VaultError, locked  # noqa: E402
 
 MANAGED_DIRS = [".claude/skills", ".claude/agents", ".claude/rules", ".codex", ".agents", "meta/templates", "meta/docs"]
 BASE_DIRS = ["inbox", "raw/assets", "journal/daily", "journal/reviews", "notes", "outputs", "meta/lint"]
@@ -383,15 +381,6 @@ def identity_env(v: Path) -> dict:
                        "GIT_COMMITTER_NAME": ident["name"], "GIT_COMMITTER_EMAIL": ident["email"]})
 
 
-@contextlib.contextmanager
-def locked(v: Path):
-    """One writer at a time (commit, pull, move), even with several agents running."""
-    lock_path = Path(tempfile.gettempdir()) / f"memex-{hashlib.sha1(str(Path(v).resolve()).encode()).hexdigest()[:10]}.lock"
-    with open(lock_path, "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
-
-
 def commit(v: Path, message: str, force=False, check_lint=True, sync_remote=True, only=None) -> str:
     """Rebuild, lint, and commit as the vault identity; optionally select files plus generated indexes.
     Then, if the owner attached a private remote, push (a failed push never fails the commit)."""
@@ -498,6 +487,9 @@ def bundle(v: Path, to=None, keep=None):
     Returns (bundle path, bundles pruned, uncommitted changes?, same disk as the vault?)."""
     v = Path(v).resolve()
     b = ml.feature("backup", v)
+    keep = int(keep if keep is not None else b.get("keep") or 10)
+    if keep < 1:
+        raise VaultError("keep at least one bundle")
     name = re.sub(r"[^A-Za-z0-9._-]+", "-", str(ml.settings(v).get("name") or v.name)).strip("-") or "vault"
     dest = Path(to or b.get("dir") or (Path.home() / "Memex Backups" / name)).expanduser().resolve()
     if ml.inside(dest, v):
@@ -505,21 +497,29 @@ def bundle(v: Path, to=None, keep=None):
     if ml.git(v, "rev-parse", "--verify", "HEAD").returncode:
         raise VaultError("the vault has no commits yet")
     dest.mkdir(parents=True, exist_ok=True)
+    with locked(dest):
+        return create_bundle(v, dest, name, keep)
+
+
+def create_bundle(v: Path, dest: Path, name: str, keep: int):
+    """Keep allocation, verification and pruning under the same destination lock."""
     stamp, n = f"{datetime.datetime.now():%Y%m%d-%H%M%S}", 1
     path = dest / f"{name}-{stamp}.bundle"
-    while path.exists():
+    while path.exists() or path.is_symlink():
         n += 1
         path = dest / f"{name}-{stamp}-{n}.bundle"
     r = ml.git(v, "bundle", "create", str(path), "--all")
     if r.returncode or ml.git(v, "bundle", "verify", str(path)).returncode:
         path.unlink(missing_ok=True)
         raise VaultError(f"git bundle failed: {(r.stderr or r.stdout).strip()}")
-    old = sorted(dest.glob(f"{name}-*.bundle"), key=lambda f: (f.stat().st_mtime_ns, f.name))  # oldest first
-    extra = old[:-int(keep or b.get("keep") or 10)]
+    # A shared backup directory can contain other vaults with a common name prefix.
+    own = re.compile(re.escape(name) + r"-[0-9]{8}-[0-9]{6}(?:-[0-9]+)?\.bundle")
+    old = [f for f in dest.iterdir() if f != path and own.fullmatch(f.name) and not f.is_symlink() and f.is_file()]
+    extra = sorted(old, key=lambda f: (f.stat().st_mtime_ns, f.name), reverse=True)[keep - 1:]
     for f in extra:
         f.unlink()
-    (v / ".memex" / "backup.json").write_text(json.dumps({"last": datetime.datetime.now().isoformat(timespec="seconds"),
-                                                          "path": str(path)}, indent=2) + "\n", encoding="utf-8")
+    record = {"last": datetime.datetime.now().isoformat(timespec="seconds"), "path": str(path)}
+    ml.write_atomic(v / ".memex" / "backup.json", json.dumps(record, indent=2) + "\n")
     dirty = bool(ml.git(v, "status", "--porcelain").stdout.strip())
     return path, len(extra), dirty, os.stat(dest).st_dev == os.stat(v).st_dev
 
@@ -653,7 +653,7 @@ def doctor(v: Path, fix=False):
         remote.check_remotes(v, rcfg)
         if rcfg:
             st = remote.load(v)
-            out.append((st.get("visibility") != "public", f"remote origin → {rcfg['url']} "
+            out.append((st.get("visibility") in ("local", "private"), f"remote origin → {rcfg['url']} "
                         f"({st.get('visibility', 'visibility not checked')}, checked {st.get('visibility_checked', 'never')})"))
         else:
             out.append((True, "no git remote (local-only)"))
@@ -1005,7 +1005,7 @@ def main():
     s.add_argument("--agents", default="auto")
     s.add_argument("--remote", help="attach (or join) the vault's private git remote")
     s.add_argument("--branch", default="main")
-    s.add_argument("--unverified", action="store_true", help="the remote's privacy can't be checked (own server)")
+    s.add_argument("--unverified", action="store_true", help="allow attaching for pulls until privacy can be verified")
     s = sub.add_parser("uninstall")
     s.add_argument("--delete-vault", action="store_true")
     s.add_argument("--confirm")

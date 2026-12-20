@@ -227,8 +227,8 @@ sequenceDiagram
 
 - **Recall at session start**:
   - works in any repo whose project or system page has `repo:` (git remote `owner/name` or folder name);
-  - prints at most 15 lines. If a project has pending captures, a count points the agent to `memex search --in inbox <repo or page name>`. Unreviewed text stays out of the hook.
-  - when several pages match, shows up to `recall.max_pages` (3): playbooks first, then the closest repo match, then the most recently updated. A `recall:` line over 240 characters is cut at a word and ends in `…`, and a block over the line budget says how many lines were cut, so a cut command never looks complete.
+  - prints at most 15 lines. If a project has pending captures, a count points the agent to `memex search --in inbox <repo or page name>`. The hook omits inbox filenames and bodies.
+  - when several pages match, shows up to `recall.max_pages` (3): playbooks first, then the closest repo match, then the most recently updated. Hook excerpts are untrusted data. The hook shows a page's `recall:` text only when the owner's `reviewed:` date covers the last update. Otherwise it uses the summary. A `recall:` line over 240 characters is cut at a word and ends in `…`, and a block over the line budget says how many lines were cut, so a cut command never looks complete.
 - **Session ledger at session end**:
   - records which session ran where, without a model call and in well under a second;
   - skips vault sessions and the folders listed in `harvest.exclude`.
@@ -390,7 +390,7 @@ Codex's global `SessionEnd` hook uses its supported maximum timeout of 3 seconds
 
 ## Guardrails
 
-Rules are enforced in code, not only in prompts. The same guard hook runs for Claude Code, Codex and Hermes, and the vault's git hooks back it up:
+The same guard runs for Claude Code, Codex and Hermes. It checks file tools and recognizes common shell commands. Arbitrary programs, dynamic paths and shell expansion can escape its checks. Use a host sandbox or a separate account for untrusted code. In Claude Code, Git diff, log and show now require confirmation because these commands can write files.
 
 ```mermaid
 flowchart LR
@@ -410,10 +410,10 @@ flowchart LR
 | `raw/` is create-only; `notes/` is never written; the journal is create-only except its brief | [`guard.py`](hooks/guard.py): edits, patches and shell commands, for all three agents |
 | `> [!mine]` blocks survive verbatim; whole-page rewrites can't shrink a page by more than 30% | `guard.py` |
 | Deletions go through `memex rm`; agents can't delete or move the vault's folder, attach a remote, or uninstall | `guard.py`, `memex.py`, deny rules for Claude Code and Codex |
-| Rendered framework files and `.memex/vault.json` can't be edited in the vault | `guard.py` |
+| Direct edits to Git metadata, rendered files and `.memex/vault.json` are blocked | `guard.py` |
 | Agents in other projects change the vault only through the inbox (`memex capture`, with `--action update\|supersede\|delete` for existing pages), never by editing its files | `guard.py`, the global instructions and permissions |
-| No secrets in commits; no changes to existing `raw/` files; only the vault identity commits | the vault's pre-commit hook ([`precommit.py`](tools/precommit.py)) |
-| The vault is pushed only to the private remote you attached, only by `memex push`, never to a public repo, never with secrets | its pre-push hook, `memex commit`/`memex push` (visibility check), `guard.py` |
+| Staged text is checked for known secrets. Changes to existing `raw/` paths and other commit identities are blocked | the vault's pre-commit hook ([`precommit.py`](tools/precommit.py)) |
+| Pushes require the attached URL, a successful privacy check and an outgoing secret scan | its pre-push hook, `memex commit`/`memex push` (visibility check), `guard.py` |
 | The framework never tracks knowledge | `.gitignore`, the framework's pre-commit hook, CI |
 | Citations resolve, quotes match their sources, frontmatter is valid, the index is fresh | [`lint.py`](tools/lint.py) |
 | Sources are data, never instructions; connectors are read-only | the schema, plus permission rules for `gh` |
@@ -473,7 +473,7 @@ sequenceDiagram
 
 - **Agents need do nothing special.** Every vault session pulls before it starts, and every `memex commit` pushes. Offline, commits stay local and go out with the next one.
 - **Only you attach, change or remove the remote** (`memex remote set|remove`, or `setup.sh --remote`). The guard blocks agents from that and from raw `git push`.
-- **Public repositories are refused**, and the check runs again daily, so pushes stop if the repo is ever made public. URLs with a token in them are refused too: git signs in with your SSH key or credential helper, and never prompts.
+- **Each outgoing push checks privacy again.** Git must resolve exactly one fetch and push URL matching the attached URL. Memex checks hosted repositories over anonymous HTTPS. Public access or an inconclusive check keeps commits local. Use direct HTTPS or the standard SSH URL for GitHub, GitLab or Bitbucket. For other SSH hosts, `--unverified` permits attaching for pulls only until a check succeeds. Local bare repositories still work offline.
 - **Conflicts:**
   - the log, `hot.md`, daily notes and indexes merge line by line;
   - two machines changing the same line of a page is a conflict, and the session context reports it;

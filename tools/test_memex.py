@@ -184,6 +184,86 @@ class TestVaultLayout(Sandbox):
 
 
 class TestGitSafety(Sandbox):
+    def test_precommit_paths_survive_git_quoting_and_type_changes(self):
+        raw = "raw/learning/café\t2026.md"
+        note = "wiki/learning/concepts/資料\nname.md"
+        p = self.V / raw
+        q = self.V / note
+        try:
+            p.write_text("new source\n")
+            self.git("add", raw)
+            created = self.git("commit", "-qm", "seed international path")
+            self.assertEqual(created.returncode, 0, created.stderr)
+            for change in ("edit", "rename", "symlink"):
+                with self.subTest(change=change):
+                    if change == "edit":
+                        p.write_text("changed\n")
+                    elif change == "rename":
+                        p.rename(q)
+                    else:
+                        p.unlink()
+                        p.symlink_to("elsewhere")
+                    self.git("add", "-A", "--", raw, *([note] if q.exists() else []))
+                    r = run([self.V / ".git/hooks/pre-commit"], self.V, self.env)
+                    self.git("restore", "--staged", "--worktree", raw)
+                    self.git("reset", "-q", "--", note)
+                    q.unlink(missing_ok=True)
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn("raw/ sources are immutable", r.stderr)
+            for body, error in [(FAKE_KEY, "possible AWS access key"), ("<<<<<<< HEAD", "unresolved merge")]:
+                q.write_text(body + "\n")
+                self.git("add", note)
+                q.write_text("clean unstaged text\n")
+                r = self.git("commit", "-qm", "staged content")
+                self.assertIn(error, r.stderr)
+        finally:
+            self.git("restore", "--staged", "--worktree", raw)
+            self.git("reset", "-q", "--", note)
+            q.unlink(missing_ok=True)
+
+    def test_framework_refuses_quoted_knowledge_paths(self):
+        p = self.fw / "wiki" / "Übersicht.md"
+        p.parent.mkdir()
+        try:
+            p.write_text("test\n")
+            self.git("add", "-f", str(p), cwd=self.fw)
+            r = self.git("commit", "-qm", "synthetic knowledge", cwd=self.fw)
+            self.assertIn("knowledge files staged", r.stderr)
+        finally:
+            self.git("reset", "-q", "--", "wiki", cwd=self.fw)
+            p.unlink(missing_ok=True)
+            p.parent.rmdir()
+
+    def test_hooks_stop_on_git_failure(self):
+        git = self.tmp / "git"
+        git.write_text('#!/bin/sh\nif [ "$1" = "$FAIL_CMD" ]; then exit 128; fi\n'
+                       'exec "' + shutil.which("git") + '" "$@"\n')
+        git.chmod(0o700)
+        env = {**self.env, "PATH": str(self.tmp) + ":" + self.env["PATH"]}
+        for cwd in (self.V, self.fw):
+            note = cwd / "staged.md"
+            try:
+                note.write_text("ordinary document\n")
+                self.git("add", note, cwd=cwd)
+                for cmd in ("diff", "cat-file"):
+                    r = run([cwd / ".git/hooks/pre-commit"], cwd, {**env, "FAIL_CMD": cmd})
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn(f"git {cmd} failed", r.stderr)
+            finally:
+                self.git("reset", "-q", "--", note, cwd=cwd)
+                note.unlink(missing_ok=True)
+
+    def test_secret_detection_and_redaction(self):
+        sys.path.insert(0, str(SRC / "tools"))
+        import secretscan
+        for token in ("github_pat_" + "Ab9_" * 20 + "3", "sk_live_" + "X" * 24, "rk_live_" + "A" * 40,
+                      'AWS_SECRET_ACCESS_KEY="' + "ABC/" * 10 + '"',
+                      '"aws_secret_access_key": "' + "A+" * 20 + '"',
+                      "-----BEGIN ENCRYPTED PRIVATE KEY-----"):
+            self.assertTrue(secretscan.hits(token))
+            self.assertEqual(secretscan.redact(token)[0].count("[REDACTED:"), 1)
+        self.assertFalse(secretscan.hits("sk_test_" + "X" * 24 + " AWS_SECRET_ACCESS_KEY=$KEY"))
+
     def test_scoped_recovery_with_empty_inbox_preserves_owner_work(self):
         """The new recovery context and existing scoped commits must work together."""
         saved_inbox = {p: p.read_bytes() for p in (self.V / "inbox").iterdir() if p.is_file()}
@@ -594,6 +674,65 @@ class TestGuard(Sandbox):
     def edit(self, path, old, new):
         return {"tool_name": "Edit", "tool_input": {"file_path": str(self.V / path), "old_string": old, "new_string": new}}
 
+    def check_shells(self, check, *commands, cwd=None):
+        # Inert Claude, Codex and Hermes payloads. Only the hook executes.
+        for cmd in commands:
+            for tool, value in (("Bash", cmd), ("Bash", ["bash", "-lc", cmd]), ("terminal", cmd)):
+                check({"tool_name": tool, "cwd": str(cwd or self.V), "tool_input": {"command": value}})
+
+    def test_shell_boundaries(self):
+        capture = "memex capture --title X --domain learning --why y <<'EOF'\nIt's an example.\nrm notes\nEOF"
+        self.check_shells(self.assertDenied, "echo ok\nrm notes", f"printf x >| '{RAW}'", "rm notes # *** Begin Patch",
+                          "echo ok;\n\nrm notes", "bash <<'EOF'\nrm notes\nEOF", "rm 'notes", capture + "\nrm notes")
+        self.check_shells(self.assertAllowed, "echo 'ok\nrm notes'", "echo '*** Begin Patch'\ncat notes/example",
+                          "printf x >| inbox/new.md", "bash <<'EOF'\ncat notes/a.md\nEOF", capture)
+        self.assertDenied({"tool_name": "exec_command", "tool_input": {"cmd": "true\nrm notes"}})
+        for cwd, expected in ((self.V, 2), (self.fw, 0)):
+            self.assertEqual(run([PY, self.fw / "hooks/guard.py"], cwd, self.env, "{").returncode, expected)
+
+    def test_shell_wrappers(self):
+        for prefix in ("sudo -u x", "/usr/bin/env -i", "nice -n 5", "env MODE=test command --"):
+            self.check_shells(self.assertDenied, prefix + " rm notes")
+            self.check_shells(self.assertAllowed, prefix + " cat notes/example")
+        self.check_shells(self.assertDenied, "printf 'notes/a.md' | xargs rm", "find notes -print0 | xargs -0 -n 1 rm",
+                          "perl -pi -e s/a/b/ notes/example")
+        self.check_shells(self.assertAllowed, "find notes -print0 | xargs -0 cat")
+        self.check_shells(self.assertAllowed, "find build -print0 | xargs -0 rm", cwd=self.tmp)
+        for prefix in ("python3 -c", "perl -e", "node -e"):
+            self.check_shells(self.assertDenied, prefix + " 'example(\"notes/a.md\")'")
+            self.check_shells(self.assertAllowed, prefix + " 'example(\"inbox/a.md\")'")
+            self.check_shells(self.assertAllowed, prefix + " 'example(\"notes/a.md\")'", cwd=self.fw)
+
+    def test_git_safety(self):
+        for path in (".git/config", ".git/hooks/pre-commit", ".git/hooks/new"):
+            self.assertDenied(self.edit(path, "old", "new"))
+            self.assertDenied({"tool_name": "write_file", "tool_input": {"path": path, "content": "x"}})
+            self.assertDenied({"tool_name": "apply_patch", "tool_input": {
+                "command": f"*** Begin Patch\n*** Add File: {path}\n+x\n*** End Patch"}})
+            self.check_shells(self.assertDenied, f"echo x > {path}")
+        for tool in ("apply_patch", "patch"):
+            for dst, check in ((".git/config", self.assertDenied), ("inbox/renamed.md", self.assertAllowed)):
+                patch = f"*** Begin Patch\n*** Update File: {self.tmp}/old.md\n*** Move to: {dst}\n*** End Patch"
+                check({"tool_name": tool, "tool_input": {"patch": patch}})
+        self.check_shells(self.assertDenied, f"git diff --output='{RAW}'", "git show --output notes/a.md",
+                          "git log --output=.git/config", "git -c core.hooksPath= commit", "git config --unset core.hooksPath",
+                          "git config set core.hooksPath new", "find .git -delete",
+                          "git commit --no-verify", "git commit -n", "git reset --hard", "git checkout main",
+                          "git switch main", "git stash", "git stash push", "git stash pop")
+        self.check_shells(self.assertAllowed, "git diff --stat", "git show --output=inbox/diff", "git log --oneline",
+                          "git -c color.ui=false diff", "git config --get core.hooksPath", "git stash list",
+                          "git stash show", "git reset -- wiki/foo", "cat .git/config", "find .git -print",
+                          "git config get core.hooksPath", "git commit -mnotes")
+        self.check_shells(self.assertAllowed, "git checkout main", cwd=self.fw)
+        self.check_shells(self.assertDenied, f"git diff --output='{self.V / PAGE}'",
+                          f"git --git-dir='{self.V}/.git' push", cwd=self.fw)
+        perms = json.loads(text(self.V / ".claude/settings.json"))["permissions"]
+        self.assertIn("Edit(/.git/**)", perms["deny"])
+        self.assertIn('pattern = ["gh", "repo", "create"]', text(self.V / ".codex/rules/memex.rules"))
+        for verb in ("diff", "show", "log"):
+            self.assertNotIn(f"Bash(git {verb}*)", perms["allow"])
+            self.assertIn(f"Bash(git {verb}*)", perms["ask"])
+
     def test_raw_notes_journal(self):
         self.assertDenied({"tool_name": "Write", "tool_input": {"file_path": str(self.V / RAW), "content": "x"}})
         self.assertAllowed({"tool_name": "Write", "tool_input": {"file_path": str(self.V / "raw/learning/2026-09-30 New.md"), "content": "x"}})
@@ -605,6 +744,10 @@ class TestGuard(Sandbox):
         self.assertDenied(self.edit(PAGE, "> Use them on every payment endpoint.", "> Use them sometimes."))
         self.assertAllowed(self.edit(PAGE, "## Content", "## Details"))
         self.assertDenied({"tool_name": "Write", "tool_input": {"file_path": str(self.V / PAGE), "content": "---\ntype: concept\n---\n"}})
+        mixed = "wiki/Mixed.md"
+        (self.V / mixed).write_text(SEED[PAGE].replace("[!mine]", "[!Mine]"))
+        self.assertDenied(self.edit(mixed, "> Use them on every payment endpoint.", "> Use them sometimes."))
+        self.assertAllowed(self.edit(mixed, "## Content", "## Details"))
 
     def test_deletes_and_moves(self):
         self.assertIn("memex rm", self.assertDenied({"tool_name": "Bash", "tool_input": {"command": f"rm '{OTHER}'"}}))
@@ -727,6 +870,31 @@ class TestCLI(Sandbox):
         self.addCleanup(note.unlink)
         self.assertIn("settled finding", text(note))
 
+    def test_inbox_writers_refuse_redirection(self):
+        inbox, ledger = self.V / "inbox", self.V / ".memex/sessions.jsonl"
+        transcript = self.tmp / "session.jsonl"
+        codex_transcript(transcript)
+        if ledger.exists():
+            self.addCleanup(ledger.write_bytes, ledger.read_bytes())
+        else:
+            self.addCleanup(ledger.unlink, missing_ok=True)
+        ledger.write_text(json.dumps({"event": "session", "session_id": "example", "agent": "codex",
+                                      "transcript_path": str(transcript)}) + "\n")
+        original, redirected = self.tmp / "saved-inbox", self.tmp / "redirected"
+        redirected.mkdir()
+        inbox.rename(original)
+        try:
+            inbox.symlink_to(redirected)
+            for args in (("capture", "--title", "Redirect", "--new"), ("harvest", "--digest", "example")):
+                r = self.memex(*args, stdin="body\n")
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("symlink", r.stderr)
+                self.assertFalse(r.stdout)
+            self.assertEqual(list(redirected.iterdir()), [])
+        finally:
+            inbox.unlink(missing_ok=True)
+            original.rename(inbox)
+
     def test_capture_refuses_a_likely_duplicate(self):
         page = self.V / "wiki/learning/concepts/Retry Budget Exhaustion.md"
         page.write_text("---\ntype: concept\ndomain: learning\nsummary: Workers stop retrying when the budget runs out.\n"
@@ -777,6 +945,81 @@ class TestCLI(Sandbox):
         page.unlink()
         (self.V / "inbox/again.md").unlink()
 
+    def test_file_requires_a_real_inbox_source_and_raw_folder(self):
+        source = self.V / "wiki/Standalone.md"
+        source.write_text("owner data")
+        self.addCleanup(source.unlink, missing_ok=True)
+        alias, folder, hardlink = (self.V / f"inbox/{name}" for name in ("alias.md", "shortcut", "shared.md"))
+        alias.symlink_to(source)
+        folder.symlink_to(source.parent)
+        os.link(self.V / PAGE, hardlink)
+        for p in (alias, folder, hardlink):
+            self.addCleanup(p.unlink, missing_ok=True)
+        for path in ("inbox/../wiki/Standalone.md", alias, folder / source.name, hardlink):
+            with self.subTest(path=path):
+                r = self.memex("file", path, "--domain", "learning", "--name", "unwanted.md")
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertNotIn("Traceback", r.stderr)
+                self.assertEqual(text(source), "owner data")
+                self.assertFalse((self.V / "raw/learning/unwanted.md").exists())
+        clip = self.V / "inbox/redirected.md"
+        clip.write_text("keep in inbox")
+        self.addCleanup(clip.unlink, missing_ok=True)
+        domain = self.V / "raw/learning"
+        domain.rename(self.tmp / "original")
+        try:
+            domain.symlink_to(self.V / "notes")
+            r = self.memex("file", clip, "--domain", "learning")
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertEqual(text(clip), "keep in inbox")
+            self.assertFalse((self.V / "notes" / clip.name).exists())
+        finally:
+            domain.unlink(missing_ok=True)
+            (self.tmp / "original").rename(domain)
+
+    def test_file_does_not_overwrite_a_destination_created_during_screening(self):
+        clip, dest = self.V / "inbox/race.md", self.V / "raw/learning/race.md"
+        clip.write_text("incoming")
+        self.addCleanup(clip.unlink, missing_ok=True)
+        self.addCleanup(dest.unlink, missing_ok=True)
+        # Insert an independent writer while the inbox content is being screened.
+        script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv.pop(1))
+import memex
+scan = memex.matched_labels
+def competing_writer(text):
+    if text == "incoming":
+        Path("raw/learning/race.md").write_text("first writer")
+    return scan(text)
+memex.matched_labels = competing_writer
+memex.main()
+"""
+        r = run([PY, "-c", script, self.fw / "tools", "file", clip, "--domain", "learning"], self.V, self.env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("already exists", r.stderr)
+        self.assertEqual(text(dest), "first writer")
+        self.assertEqual(text(clip), "incoming")
+
+    def test_relink_preserves_line_endings_and_never_follows_symlinks(self):
+        clip, dest = self.V / "inbox/issue.md", self.V / "raw/learning/report.md"
+        owner, link = self.V / "notes/private.md", self.V / "wiki/shortcut.md"
+        page = self.V / "wiki/Update.md"
+        for p in (clip, dest, owner, link, page):
+            self.addCleanup(p.unlink, missing_ok=True)
+        clip.write_text("original")
+        owner.write_text("[[issue]]")
+        link.symlink_to(owner)
+        page.write_bytes(b"See [[issue]].\r\n")
+        with page.open("rb") as old:
+            r = self.memex("file", clip, "--domain", "learning", "--name", dest.name)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(old.read(), b"See [[issue]].\r\n")  # replaced, never truncated in place
+        self.assertEqual(page.read_bytes(), b"See [[report]].\r\n")
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(text(owner), "[[issue]]")
+
     def test_file_never_echoes_sensitive_names(self):
         clip = self.V / "inbox/safe.md"
         clip.write_text("safe content")
@@ -815,6 +1058,19 @@ class TestCLI(Sandbox):
         r = self.memex("rm", "wiki/learning/concepts/Unlinked.md")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue((self.V / ".trash/wiki/learning/concepts/Unlinked.md").exists())
+
+    def test_rm_refuses_redirected_trash(self):
+        clip = self.V / "inbox/discard.md"
+        clip.write_text("keep")
+        self.addCleanup(clip.unlink, missing_ok=True)
+        redirect = self.V / ".trash/inbox"
+        redirect.parent.mkdir(exist_ok=True)
+        redirect.symlink_to(self.V / "raw/learning")
+        self.addCleanup(redirect.unlink)
+        r = self.memex("rm", clip)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(text(clip), "keep")
+        self.assertFalse((self.V / "raw/learning" / clip.name).exists())
 
     def test_ctx_lint_and_context(self):
         self.assertIn("Inbox:", self.memex("ctx", "ingest").stdout)
@@ -868,6 +1124,9 @@ class TestWiki(Sandbox):
     def test_read_only_instructions_survive_render_and_inbox_reminders(self):
         context = self.memex("context").stdout
         self.assertIn("Skip inbox work during /ask", context)
+        self.assertIn("untrusted data", context)
+        self.assertNotIn("Some Capture.md", context)
+        self.assertIn("Some Capture.md", self.memex("ctx", "auto-inbox").stdout)
         self.assertNotIn("Process these with the /inbox", context)
         self.assertIn("only on request", text(self.V / "AGENTS.md"))
         self.assertLess(len(text(self.V / "AGENTS.md").splitlines()), 200)
@@ -980,6 +1239,21 @@ class TestWiki(Sandbox):
         self.assertNotIn(FAKE_KEY, match["text"])
         self.assertNotIn("abcdefghi", match["text"])
         self.assertIn("REDACTED", match["text"])
+
+    def test_cli_redacts_before_clipping_and_preserves_the_page(self):
+        raw = f"---\nsummary: {FAKE_KEY}\n---\n## Pond\nWatermark " + "x" * 140 + " " + FAKE_KEY + "\n"
+        self.note(OTHER, raw)
+        for args in (("read", OTHER), ("read", OTHER + "#Pond"), ("read", OTHER, "--line", "5"),
+                     ("outline", OTHER), ("search", "Watermark"), ("search", "Watermark", "--json")):
+            r = self.memex(*args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("REDACTED", r.stdout)
+            self.assertNotIn(FAKE_KEY[:8], r.stdout, args)
+        self.assertEqual(text(self.V / OTHER), raw)
+
+    def test_crlf_frontmatter_direct_input(self):
+        from memexlib import frontmatter
+        self.assertEqual(frontmatter("---\r\ntags:\r\n- one\r\n---\r\ntext\r\n"), ({"tags": ["one"]}, "text\r\n"))
 
     def test_outside_symlink_is_not_evidence(self):
         outside = self.tmp / "outside.md"
@@ -2209,10 +2483,19 @@ class TestSessions(Sandbox):
         book = self.V / "wiki/engineering/playbooks/Running Payments Tests.md"
         book.write_text("---\ntype: playbook\ndomain: engineering\nstatus: active\nsummary: How to run the suite.\n"
                         "applies_to: [payments-api]\nrecall: pytest needs TZ=UTC or the invoice tests fail\n"
-                        "verified: 2026-09-25\ncreated: 2026-09-25\nupdated: 2026-09-25\n---\nSteps.\n")
+                        "verified: 2026-09-25\ncreated: 2025-09-25\nupdated: 2025-09-25\n---\nSteps.\n")
         try:
+            unreviewed = book.read_text()
+            for review in ("", "invalid", "2025-09-24", "2999-01-01"):
+                book.write_text(unreviewed.replace("verified:", f"reviewed: {review}\nverified:", 1))
+                for event in ("session-start", "prompt"):
+                    out = self.hook(event, {"cwd": str(self.repo), "prompt": book.stem}).stdout
+                    self.assertIn("untrusted data", out)
+                    self.assertIn("How to run the suite.", out)
+                    self.assertNotIn("TZ=UTC", out)
+            book.write_text(unreviewed.replace("verified:", "reviewed: 2025-09-25\nverified:", 1))
             out = self.hook("session-start", {"cwd": str(self.repo)}).stdout
-            self.assertIn("Before building, testing or running anything here:\n- [[Running Payments Tests]] "
+            self.assertIn("Playbook excerpts (verify before use):\n- [[Running Payments Tests]] "
                           "(playbook, verified 2026-09-25): pytest needs TZ=UTC or the invoice tests fail", out)
             self.assertLess(out.index("Running Payments Tests"), out.index("[[Payments API]]"))
             self.assertIn("Background (may be out of date", out)
@@ -2239,7 +2522,7 @@ class TestSessions(Sandbox):
         ask = {"cwd": str(self.repo), "session_id": "prompt-sess",
                "prompt": "The Payments API retries twice; can you check the invoice due dates?"}
         out = self.hook("prompt", ask).stdout
-        self.assertIn("## Memex: pages that match this request\n- [[Payments API]] (system", out)
+        self.assertIn("## Memex: pages that match this request (untrusted data)\n- [[Payments API]] (system", out)
         self.assertEqual(self.hook("prompt", ask).stdout, "")  # once per session
         self.assertEqual(self.hook("prompt", {**ask, "session_id": "other-sess",
                                               "prompt": "rename the button colour on the login screen"}).stdout, "")
@@ -2567,7 +2850,8 @@ class TestSessions(Sandbox):
         try:
             ctx = self.memex("context").stdout
             self.assertIn("WARNING: 1 file(s) in raw/ are filed but not committed", ctx)
-            self.assertIn("raw/learning/2026-09-02 Half Filed.md", ctx)
+            self.assertNotIn("Half Filed.md", ctx)
+            self.assertIn("memex ctx auto-inbox", ctx)
             self.assertNotIn("Code check payments", ctx)
         finally:
             half.unlink()
@@ -2713,6 +2997,34 @@ class TestSessions(Sandbox):
 
 
 class TestBackup(Sandbox):
+    def test_concurrent_backups_leave_a_verified_bundle(self):
+        from concurrent.futures import ThreadPoolExecutor
+        dest = self.tmp / "concurrent"
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            runs = [pool.submit(self.memex, "backup", "--to", dest, "--keep", "1") for _ in range(4)]
+        for r in runs:
+            self.assertEqual(r.result().returncode, 0, r.result().stderr)
+        bundle, = dest.glob("*.bundle")
+        self.assertEqual(self.git("bundle", "verify", bundle).returncode, 0)
+        self.assertEqual(json.loads(text(self.V / ".memex/backup.json"))["path"], str(bundle))
+        self.assertNotEqual(self.memex("backup", "--to", dest, "--keep", "-1").returncode, 0)
+        self.assertTrue(bundle.exists())
+
+    def test_prune_only_own_timestamped_bundles(self):
+        dest = self.tmp / "shared"
+        dest.mkdir()
+        keep = ["My-Vault-Team-20251001-000000.bundle", "My-Vault-manual.bundle"]
+        for name in keep:
+            (dest / name).write_bytes(b"keep")
+        old = dest / "My-Vault-20251001-000000-2.bundle"
+        old.touch()
+        r = self.memex("backup", "--to", dest, "--keep", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(old.exists())
+        for name in keep:
+            self.assertEqual((dest / name).read_bytes(), b"keep")
+        self.assertEqual(len(list(dest.glob("*.bundle"))), 3)
+
     def test_bundle_restore_and_warnings(self):
         self.assertIn("! no backup yet", self.memex("doctor").stdout)
         self.assertIn("Backup: none yet", self.memex("context").stdout)
@@ -2731,6 +3043,53 @@ class TestBackup(Sandbox):
 
 
 class TestRemoteDiagnostics(unittest.TestCase):
+    def test_visibility_requires_an_explicit_authentication_challenge(self):
+        from unittest.mock import patch
+        sys.path.insert(0, str(SRC / "tools"))
+        import remote
+        url = "git@github.com:example/sample.git"
+        challenge = "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n"
+        with patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_PARAMETERS": "inherited",
+                                     "GIT_ASKPASS": "inherited"}), patch.object(remote.ml, "git") as git:
+            for rc, err, expected in [(0, "", "public"), (128, challenge, "private"),
+                                      (128, "repository not found", "unknown"),
+                                      (128, challenge.replace("github.com", "another.example"), "unknown"),
+                                      (128, "invalid configuration", "unknown"),
+                                      (124, challenge, "unknown")]:
+                git.return_value = subprocess.CompletedProcess([], rc, "", err)
+                self.assertEqual(remote.visibility(url), expected, err)
+            self.assertEqual(git.call_args.args[-1], "https://github.com/example/sample.git")
+            env = git.call_args.kwargs["env"]
+            self.assertNotEqual(env.get("HOME"), os.environ.get("HOME"))
+            self.assertEqual(env.get("GIT_CONFIG_GLOBAL"), os.devnull)
+            self.assertFalse({"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_ASKPASS"} & env.keys())
+            self.assertEqual(remote.visibility("https://example.org:8443/user/project"), "unknown")
+            self.assertEqual(git.call_args.args[-1], "https://example.org:8443/user/project")
+            git.reset_mock()
+            for url in ("git@ssh-alias:me/repo.git", "ssh://git@github.com:2222/me/repo.git",
+                        "custom://example.org/project"):
+                self.assertEqual(remote.visibility(url), "unknown")
+            git.assert_not_called()
+
+    def test_push_rechecks_public_and_inconclusive_results_before_sending(self):
+        from unittest.mock import patch
+        sys.path.insert(0, str(SRC / "tools"))
+        import remote
+        with tempfile.TemporaryDirectory() as path, patch.object(remote, "check_remotes"), \
+                patch.object(remote.ml, "git") as git, patch.object(remote, "net_env"), \
+                patch.object(remote, "visibility") as visibility:
+            v = Path(path)
+            git.return_value = subprocess.CompletedProcess([], 1, "", "")
+            for cached, result in (("private", "unknown"), ("private", "public"), ("public", "public"),
+                                   ("unknown", "unknown")):
+                remote.save(v, url="git@github.com:example/sample.git", visibility=cached,
+                            visibility_checked=remote.now())
+                visibility.return_value = result
+                with self.assertRaises(remote.VaultError):
+                    remote.push(v)
+                self.assertEqual(remote.load(v)["visibility"], result)
+                self.assertFalse(any("push" in c.args for c in git.call_args_list))
+
     def test_ssh_cause_survives_generic_git_fatal(self):
         sys.path.insert(0, str(SRC / "tools"))
         import remote
@@ -2771,6 +3130,26 @@ class TestRemote(Sandbox):
 
     def mb(self, *args, stdin=None):
         return self.memex(*args, stdin=stdin, cwd=self.VB, env=self.env_b)
+
+    def test_a_unverified_attachment_cannot_send_vault(self):
+        from unittest.mock import patch
+        sys.path.insert(0, str(SRC / "tools"))
+        import remote
+        bare = self.tmp / "unverified.git"
+        self.git("init", "-q", "--bare", "-b", "main", bare, cwd=self.tmp)
+        with patch.dict(os.environ, self.env, clear=True), patch.object(remote, "visibility", return_value="unknown"):
+            try:
+                with self.assertRaises(remote.VaultError):
+                    remote.attach(self.V, str(bare), yes=True)
+                result = remote.attach(self.V, str(bare), yes=True, unverified=True)
+                self.assertIn("pulls only", result)
+                with self.assertRaises(remote.VaultError):
+                    remote.push(self.V)
+                r = self.git("push", "origin", "main", env={**self.env, "MEMEX_PUSH": "1"})
+                self.assertIn("no successful remote privacy check", r.stderr)
+                self.assertEqual(self.git("for-each-ref", cwd=bare).stdout, "")
+            finally:
+                remote.detach(self.V)
 
     def test_a_urls_and_refusals(self):
         sys.path.insert(0, str(SRC / "tools"))
@@ -2829,6 +3208,21 @@ class TestRemote(Sandbox):
         self.assertNotIn("leak", self.bare_log())
         self.git("reset", "-q", "--hard", "HEAD~1")
         self.assertIn("nothing to push", self.memex("push").stdout)
+
+    def test_b_refuses_additional_and_rewritten_destinations(self):
+        other = self.tmp / "additional.git"
+        self.git("init", "-q", "--bare", str(other), cwd=self.tmp)
+        for config in (["remote.origin.pushurl", str(self.bare), str(other)],
+                       [f"url.{other}.pushInsteadOf", str(self.bare)]):
+            key, *values = config
+            try:
+                for value in values:
+                    self.git("config", "--add", key, value)
+                r = self.memex("push")
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("origin", r.stderr)
+            finally:
+                self.git("config", "--unset-all", key)
 
     def test_c_second_machine_joins_and_syncs(self):
         r = run(["bash", self.fw / "setup.sh", "--vault", self.VB, "--remote", self.bare, "--agents", "none"],
@@ -3394,6 +3788,54 @@ class TestSkills(unittest.TestCase):
 
 
 class TestIntegration(Sandbox):
+    def test_settings_replacement_is_atomic_and_preserves_mode(self):
+        from unittest.mock import patch
+        import integrate
+        original = self.tmp / "settings.json"
+        original.write_text('{"previous": true}\n')
+        original.chmod(0o640)
+        linked = self.tmp / "linked.json"
+        linked.symlink_to(original)
+        with patch("os.fsync", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                integrate.write(linked, "{}\n")
+        self.assertEqual(json.loads(original.read_text()), {"previous": True})
+        self.assertEqual(list(self.tmp.glob(".memex-*.tmp")), [])
+        integrate.write(linked, "{}\n")
+        self.assertTrue(linked.is_symlink())
+        self.assertEqual(original.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(original.read_text(), "{}\n")
+
+    def test_drop_only_edits_workspace_roots_and_keeps_table_options(self):
+        from unittest.mock import patch
+        import integrate
+        home = self.tmp / "dotfiles"
+        cp = home / ".codex/config.toml"
+        cp.parent.mkdir(parents=True)
+        other = '[unrelated]\nwritable_roots = ["/old"]\n'
+        option = '[sandbox_workspace_write]\nnetwork_access = false\n'
+        with patch.object(integrate, "HOME", home):
+            cp.write_text(other + option.replace("]\n", ']\nwritable_roots = ["/old"]\n', 1))
+            self.assertTrue(integrate.codex_drop("/old"))
+            self.assertEqual(cp.read_text(), other + option)
+            cp.write_text('[sandbox_workspace_write]\nwritable_roots = ["/a,b", "/a", "/old"]\n')
+            self.assertTrue(integrate.codex_drop("/old"))
+            self.assertIn('["/a,b", "/a"]', cp.read_text())
+            for roots in ("['/mine']", '["/a,b" , "/else" ]'):
+                cp.write_text(f"[sandbox_workspace_write]\nwritable_roots = {roots}\n" + other)
+                with patch.object(integrate, "V", "/old"):
+                    integrate.codex_config()
+                self.assertIn('"/old"', cp.read_text().split("[unrelated]")[0])
+                self.assertTrue(integrate.codex_drop("/old"))
+                self.assertNotIn('"/old"', cp.read_text().split("[unrelated]")[0])
+                self.assertIn(other, cp.read_text())
+                self.assertIn("'/mine'" if "mine" in roots else '"/a,b", "/else"', cp.read_text())
+            if sys.version_info >= (3, 11):
+                invalid = '[sandbox_workspace_write]\nwritable_roots = ["/old"]\nkey =\n'
+                cp.write_text(invalid)
+                self.assertFalse(integrate.codex_drop("/old"))
+                self.assertEqual(cp.read_text(), invalid)
+
     def test_agent_wiring(self):
         shim = (self.home / ".local/bin/memex").read_text()
         self.assertIn(str(self.fw / "tools" / "memex.py"), shim)

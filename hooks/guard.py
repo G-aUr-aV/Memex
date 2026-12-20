@@ -15,7 +15,7 @@ vault pass, and with no vault configured every call passes.
   wiki/      `> [!mine]` blocks survive verbatim; full overwrites may not shrink a page by >30%
   content    deleting files in wiki/ inbox/ outputs/ goes through `memex rm` (trash + backlink check)
   managed    files rendered from the framework by `memex sync` (AGENTS.md, .claude/skills, …) are never
-             changed inside the vault; .memex/vault.json and .memex/state.json belong to the owner and the tools
+             changed inside the vault; .git/, .memex/vault.json and .memex/state.json belong to the owner and the tools
   container  the vault, or a folder holding it (such as the framework clone), is never deleted or moved;
              where the vault sits inside that folder, `git clean -ff/-x/-X` and `git stash --all` are blocked
   outside    an agent whose session runs outside the vault (in another project) changes the vault only
@@ -59,7 +59,7 @@ def configured_vault():
 
 FRAMEWORK = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 ROOT = configured_vault()
-MINE = re.compile(r"(?m)^> \[!mine\][+-]?[^\n]*\n(?:>[^\n]*(?:\n|$))*")
+MINE = re.compile(r"(?im)^> \[!mine\][+-]?[^\n]*\n(?:>[^\n]*(?:\n|$))*")
 BRIEF = re.compile(r"(?m)^> \[!brief\][+-]?[^\n]*\n(?:>[^\n]*(?:\n|$))*")
 PLACEHOLDERS = {"", "(none yet)", "(none yet.)", "-"}
 SHRINK_EXEMPT = {"wiki/hot.md"}
@@ -74,7 +74,16 @@ DELETE_VERBS = {"rm", "rmdir", "unlink", "shred", "trash", "srm"}
 WRITE_VERBS = {"truncate", "tee"}
 COPY_VERBS = {"cp", "install", "rsync", "ln"}
 SHELLS = {"sh", "bash", "zsh", "dash"}
-SEPARATORS = {"&&", "||", ";", "|", "&", "(", ")", "\n", ";;", "|&"}
+INLINE = {"python": "-c", "python3": "-c", "perl": "-e", "node": "-e"}
+PROTECTED_DIR = re.compile(r"(?<![\w.-])(?:notes|raw|journal|\.git|\.memex)/", re.I)
+SEPARATORS = ";&|()\n"
+REDIRECTS = {">", ">>", ">|", ">&", "&>", "&>>", "<>", "<", "<<", "<<<", "<&"}
+WRAPPERS = {  # options that consume another word
+    "sudo": {"-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt"},
+    "nice": {"-n", "--adjustment"}, "env": {"-u", "--unset"},
+    "xargs": {"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--max-args", "--max-procs"},
+    "command": set(), "exec": {"-a"}, "nohup": set(), "time": {"-f", "-o"},
+}
 _managed = None
 
 
@@ -141,8 +150,12 @@ def outside_target(tok, cwd):
             check_outside(w[0])
 
 
+def owner_path(r):
+    return fold(r) in OWNER_ONLY or fold(r.split("/", 1)[0]) == ".git"
+
+
 def check_owned(r):
-    if fold(r) in OWNER_ONLY:
+    if owner_path(r):
         raise Deny(f"{r} holds the vault's settings or sync state; only the owner (or memex setup/sync) changes it.")
     if is_managed(r):
         raise Deny(f"{r} is rendered from the Memex framework by `memex sync`, so a change here would be overwritten. "
@@ -234,11 +247,13 @@ def operations(d):
     if not isinstance(ti, dict):
         ti = {"command": ti}
     cmd = ti.get("command")
-    patch = ti.get("patch") or ti.get("input") or (cmd if isinstance(cmd, str) and "*** Begin Patch" in cmd else None)
-    if tool == "apply_patch" or (patch and "*** Begin Patch" in str(patch)) or (tool == "patch" and ti.get("mode") == "patch"):
-        return parse_patch(str(patch or cmd or ""))
     if tool in ("Bash", "terminal", "shell", "exec_command", "local_shell"):
-        return [("shell", None, shell_text(cmd if cmd is not None else ti.get("cmd")))]
+        shell = shell_text(cmd if cmd is not None else ti.get("cmd"))
+        # A patch piped through a shell needs both checks. A marker never suppresses the shell check.
+        return [("shell", None, shell)] + (parse_patch(shell) if "*** Begin Patch" in shell else [])
+    patch = ti.get("patch") or ti.get("input") or cmd or ""
+    if tool == "apply_patch" or (tool == "patch" and (ti.get("mode") == "patch" or "*** Begin Patch" in str(patch))):
+        return parse_patch(str(patch))
     if tool in ("Write", "write_file"):
         return [("write", ti.get("file_path") or ti.get("path"), ti.get("content", ""))]
     if tool in ("Edit", "patch"):
@@ -311,32 +326,43 @@ def check_delete(r, top):
         raise Deny(f"delete {r} with `memex rm \"{r}\"`, which checks backlinks and keeps a copy in .trash/.")
 
 
-def check_move(r, top, dst):
+def check_move(r, top):
     if r == ".":
         raise Deny(f"this would move the Memex vault ({ROOT}) or a folder that contains it; the vault's path is recorded in ~/.config/memex/config.json.")
     if top in IMMUTABLE:
         raise Deny(f"{r} can't be moved or renamed: raw/ is immutable, and notes/ and journal/ belong to the owner.")
     check_owned(r)
-    if dst:
-        if dst[1] == "notes":
-            raise Deny("agents don't write into notes/ (the owner's own writing).")
-        check_owned(dst[0])
 
 
-def tokens(cmd):
-    lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()<>")
+def tokens(cmd, cwd):
+    # A quoted capture here-document is note data, including apostrophes and example commands.
+    header, _, body = cmd.partition("\n")
+    match = re.fullmatch(r"""\s*memex\s+capture\s+[^#;&|<>]*<<\s*(['"])(\w+)\1\s*""", header)
+    if match:
+        lines = body.split("\n")
+        if match[2] in lines:
+            cmd = "\n".join([header] + lines[lines.index(match[2]) + 1:])
+    punctuation = SEPARATORS + "<>"
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=punctuation)
+    lex.whitespace = " \t\r"
     lex.whitespace_split = True
     lex.commenters = ""
     try:
-        return list(lex)
-    except ValueError:  # unbalanced quotes: fall back to a plain split
-        return cmd.split()
+        for word in lex:
+            if word and not word.strip(punctuation):
+                # shlex groups adjacent punctuation, including a semicolon followed by newlines.
+                yield from re.findall(r"&>>?|>>|>\||>&|<<<|<<|<>|<&|.", word, re.S)
+            else:
+                yield word
+    except ValueError:
+        if where(cwd, cwd) or fold(ROOT) in fold(cmd):
+            raise Deny("couldn't parse this vault command. Check quoting or split it into simpler calls.")
+        yield from cmd.split()
 
 
 def protected(tok, cwd, tops, whole=False, owned=False):
-    """(rel, top) if tok names an existing path in the vault whose top folder is in tops (or, with owned=True,
-    a managed or owner-only file). With whole=True, the vault itself or a folder containing it counts too
-    (reported as ".")."""
+    """Existing vault paths in tops, plus new notes and (when owned) managed and owner-only paths.
+    With whole=True, the vault itself or a folder containing it counts too (reported as ".")."""
     if not tok or tok.startswith("-") or not ROOT:
         return None
     if any(c in tok for c in "*?["):  # a glob: check what it would match
@@ -354,14 +380,18 @@ def protected(tok, cwd, tops, whole=False, owned=False):
     r, top = w
     if r == ".":
         return w if whole else None
-    if not os.path.exists(os.path.join(ROOT, r)):
-        return None
-    if top in tops or (owned and (fold(r) in OWNER_ONLY or is_managed(r))):
+    if owned and (owner_path(r) or is_managed(r)):
+        return w
+    if top in tops and (top == "notes" or os.path.exists(os.path.join(ROOT, r))):
         return w
     return None
 
 
-def deny_overwrite(w, how="overwrite"):
+def check_output(target, cwd, how="overwrite"):
+    outside_target(target, cwd)
+    w = protected(target, cwd, IMMUTABLE, owned=True)
+    if not w:
+        return
     if w[1] in IMMUTABLE:
         raise Deny(f"this command would {how} {w[0]}; raw/ is immutable and notes/ and journal/ belong to the owner.")
     check_owned(w[0])
@@ -406,68 +436,106 @@ def check_owner_only(verb, args):
 
 
 def check_git(args, cwd):
+    hook_override = targets_vault = False
     while args and args[0].startswith("-"):  # global options: git -C <dir> …, git -c k=v …
-        if args[0] == "-C" and len(args) > 1:
-            cwd = os.path.join(cwd, os.path.expanduser(args[1]))
-            args = args[2:]
-        elif args[0] == "-c" and len(args) > 1:
-            args = args[2:]
-        else:
+        opt, args = args[0], args[1:]
+        if opt in ("-C", "-c", "--config-env", "--git-dir", "--work-tree") and args:
+            opt += ("=" if opt.startswith("--") else "") + args[0]
             args = args[1:]
+        if opt.startswith("-C"):
+            cwd = os.path.join(cwd, os.path.expanduser(opt[2:]))
+        elif opt.startswith(("--git-dir=", "--work-tree=")) and where(opt.partition("=")[2], cwd):
+            targets_vault = True
+        elif opt.lower().startswith(("-ccore.hookspath=", "--config-env=core.hookspath=")):
+            hook_override = True
     if not args:
         return
+    targets_vault = targets_vault or where(cwd, cwd) is not None
     sub, rest = args[0], args[1:]
+    for i, option in enumerate(rest):
+        if option == "--":
+            break
+        if option.startswith("--output="):
+            check_output(option.partition("=")[2], cwd)
+        elif option == "--output" and i + 1 < len(rest):
+            check_output(rest[i + 1], cwd)
     flags = [a for a in rest if a.startswith("-")]
     short = "".join(a[1:] for a in flags if not a.startswith("--"))
     if sub == "clean":
-        if where(cwd, cwd):
+        if targets_vault:
             raise Deny("git clean inside the vault would delete uncommitted captures and notes.")
         forces = short.count("f") + flags.count("--force")
         if holds_vault(cwd) and (forces >= 2 or "x" in short or "X" in short):
             raise Deny(f"this git clean could delete the Memex vault ({ROOT}), which sits inside this folder and "
                        "has no remote. Clean specific paths instead.")
-    if where(cwd, cwd):
+    if targets_vault:
+        if hook_override or "--no-verify" in flags or (sub == "commit" and any(re.match(r"^-[aqsv]*n", a) for a in flags)):
+            raise Deny("vault git hooks must run. Use memex commit for vault changes.")
+        if (sub in ("checkout", "switch") or (sub == "reset" and {"--hard", "--merge", "--keep"}.intersection(flags))
+                or (sub == "stash" and rest[:1] not in (["list"], ["show"]))):
+            raise Deny(f"git {sub} can replace protected vault files. Leave this operation to the owner.")
         if sub == "push":
             raise Deny("the vault isn't pushed with git push: `memex commit` syncs it (or `memex push`), and only to "
                        "the private remote the owner attached.")
         if sub == "remote" and rest and rest[0] in ("add", "set-url", "remove", "rm", "rename", "set-head"):
             owner_only("Changing the vault's git remotes", "memex remote set <url>   (or: memex remote remove)")
-        keys = [a for a in rest if not a.startswith("-")]
-        if sub == "config" and keys and keys[0].lower().startswith(("remote.", "core.hookspath", "url.")) and len(keys) > 1:
-            raise Deny(f"git config {keys[0]} in the vault changes where it pushes or which hooks run; only "
-                       "`memex remote set` (owner) and `memex doctor --fix` change these.")
+        if sub == "config":
+            keys = [a.lower() for a in rest if not a.startswith("-")]
+            writes = (len(keys) > 1 and keys[0] != "get") or any(
+                a.startswith(("--unset", "--remove-section", "--rename-section")) for a in flags)
+            if writes and any(k.startswith(("remote.", "core.hookspath", "url.")) for k in keys):
+                raise Deny("only `memex remote set` (owner) and `memex doctor --fix` change the vault's remote or hooks.")
     if sub == "stash" and holds_vault(cwd) and ("--all" in flags or "a" in short):
         raise Deny(f"git stash --all would sweep the Memex vault ({ROOT}), which sits inside this folder, into a stash.")
     if sub in ("rm", "mv", "checkout", "restore"):
         paths = [a for a in rest if not a.startswith("-")]
         for a in paths:
-            w = protected(a, cwd, CONTENT if sub in ("rm", "mv") else IMMUTABLE, whole=True, owned=sub in ("rm", "mv"))
+            w = protected(a, cwd, CONTENT if sub in ("rm", "mv") else IMMUTABLE, whole=True, owned=True)
             if w:
                 raise Deny(f"git {sub} on {w[0]} isn't allowed: raw/ is immutable, notes/ and journal/ belong "
                            "to the owner, and other files are removed with `memex rm` or moved with `obsidian move`.")
 
 
+def command_words(segment, cwd):
+    """Check redirections and unwrap common command prefixes. xargs adds paths we cannot see."""
+    words = []
+    it = iter(segment)
+    for word in it:
+        if word in REDIRECTS:
+            target = next(it, "")
+            if ">" in word:
+                check_output(target, cwd)
+        else:
+            words.append(word)
+    dynamic = False
+    while words:
+        prefix = os.path.basename(words[0])
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+            words = words[1:]
+        elif prefix in WRAPPERS:
+            dynamic |= prefix == "xargs"
+            words = words[1:]
+            while words and words[0].startswith("-"):
+                option = words[0]
+                words = words[2 if option in WRAPPERS[prefix] else 1:]
+                if option == "--":
+                    break
+        else:
+            break
+    return words, dynamic
+
+
 def check_shell(cmd, cwd, depth=0):
-    toks = tokens(cmd)
     seg, segs = [], []
-    for t in toks:
-        if t in SEPARATORS:
+    for t in tokens(cmd, cwd):
+        if t and t in SEPARATORS:
             segs.append(seg)
             seg = []
         else:
             seg.append(t)
     segs.append(seg)
     for seg in segs:
-        # redirections: > file, >> file, &> file
-        for i, t in enumerate(seg):
-            if set(t) <= set("<>&") and ">" in t and i + 1 < len(seg):
-                outside_target(seg[i + 1], cwd)
-                w = protected(seg[i + 1], cwd, IMMUTABLE, owned=True)
-                if w and w[0] != ".":
-                    deny_overwrite(w)
-        words = [t for t in seg if not (set(t) <= set("<>&0123456789") and (">" in t or "<" in t))]
-        while words and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]) or words[0] in ("sudo", "command", "env", "nice", "nohup", "time", "xargs", "exec")):
-            words = words[1:]
+        words, dynamic = command_words(seg, cwd)
         if not words:
             continue
         verb, args = os.path.basename(words[0]), words[1:]
@@ -482,13 +550,19 @@ def check_shell(cmd, cwd, depth=0):
                     check_shell(args[i + 1], cwd, depth + 1)
                     break
             continue
+        # Inline code isn't shell syntax. Refuse explicit protected paths, without trying
+        # to interpret arbitrary programs or dynamically constructed paths.
+        if verb in INLINE and INLINE[verb] in args:
+            program = " ".join(args)
+            if (where(cwd, cwd) or fold(ROOT) in fold(program)) and PROTECTED_DIR.search(program):
+                raise Deny("can't check an inline program using protected vault paths. Use a direct read or Memex command.")
+        inplace = verb in ("sed", "gsed", "perl") and any(
+            a.startswith("-i") or a == "--in-place" or (verb == "perl" and re.match(r"^-[a-z]*i", a)) for a in args)
+        if dynamic and (inplace or verb in DELETE_VERBS | WRITE_VERBS | COPY_VERBS | {"mv"}):
+            if where(cwd, cwd) or fold(ROOT) in fold(cmd):
+                raise Deny("xargs hides the vault paths this command changes. Name them directly.")
         paths = [a for a in args if not a.startswith("-")]
-        if verb in DELETE_VERBS | WRITE_VERBS | {"mv"}:
-            for a in paths:
-                outside_target(a, cwd)
-        elif verb in COPY_VERBS and paths:
-            outside_target(paths[-1], cwd)
-        elif verb in ("sed", "gsed", "perl") and any(a.startswith("-i") or a == "--in-place" for a in args):
+        if verb in DELETE_VERBS | {"mv"}:
             for a in paths:
                 outside_target(a, cwd)
         elif verb == "obsidian" and OUTSIDE_SESSION and args and OBSIDIAN_WRITES.search(args[0]):
@@ -502,26 +576,16 @@ def check_shell(cmd, cwd, depth=0):
             for a in paths[:-1]:
                 w = protected(a, cwd, CONTENT, whole=True, owned=True)
                 if w:
-                    check_move(*w, None)
+                    check_move(*w)
                     raise Deny("move vault files with `obsidian move path=\"…\" to=\"…\"` (it keeps links intact), not mv.")
             if paths:
-                w = protected(paths[-1], cwd, IMMUTABLE, owned=True)
-                if w and w[0] != ".":
-                    deny_overwrite(w)
-        elif verb in WRITE_VERBS or verb in COPY_VERBS:
-            targets = paths if verb in WRITE_VERBS else paths[-1:]
-            for a in targets:
-                w = protected(a, cwd, IMMUTABLE, owned=True)
-                if w and w[0] != ".":
-                    deny_overwrite(w)
-        elif verb in ("sed", "gsed", "perl") and any(a.startswith("-i") or a == "--in-place" or (verb == "perl" and re.match(r"^-[a-z]*i", a)) for a in args):
-            for a in paths:
-                w = protected(a, cwd, IMMUTABLE, owned=True)
-                if w and w[0] != ".":
-                    deny_overwrite(w, "edit in place")
+                check_output(paths[-1], cwd)
+        elif verb in WRITE_VERBS | COPY_VERBS or inplace:
+            for a in paths[-1:] if verb in COPY_VERBS else paths:
+                check_output(a, cwd, "edit in place" if inplace else "overwrite")
         elif verb == "find" and "-delete" in args:
             for a in paths:
-                if protected(a, cwd, CONTENT, whole=True):
+                if protected(a, cwd, CONTENT, whole=True, owned=True):
                     raise Deny("find -delete inside the vault isn't allowed; remove files with `memex rm`.")
         elif verb == "git" and args:
             check_git(args, cwd)
@@ -548,7 +612,7 @@ def check_shell(cmd, cwd, depth=0):
                 if args[0] == "delete":
                     check_delete(*w)
                 elif w[1] in IMMUTABLE:
-                    check_move(*w, None)
+                    check_move(*w)
                 else:
                     check_owned(w[0])
 
@@ -572,6 +636,12 @@ def evaluate(d):
         if kind == "shell":
             check_shell(data or "", cwd)
             continue
+        if kind == "move":
+            dst = where(data, cwd)
+            if dst:
+                check_outside(dst[0])
+                check_owned(dst[0])
+                check_write(*dst, os.path.join(ROOT, dst[0]), None)
         w = where(target, cwd)
         if not w:
             continue
@@ -587,13 +657,16 @@ def evaluate(d):
         elif kind == "delete":
             check_delete(r, top)
         elif kind == "move":
-            check_move(r, top, where(data, cwd))
+            check_move(r, top)
 
 
 def main():
     try:
         d = json.load(sys.stdin)
     except Exception:
+        if ROOT and where(os.getcwd(), os.getcwd()):
+            print("Memex guard: malformed tool input in the vault.", file=sys.stderr)
+            sys.exit(2)
         sys.exit(0)
     try:
         evaluate(d)
@@ -601,7 +674,7 @@ def main():
         print(f"Memex guard: {e}", file=sys.stderr)
         sys.exit(2)
     except Exception as e:  # a guard bug must not block unrelated work outside the vault
-        if ROOT and fold(ROOT) in fold(json.dumps(d, ensure_ascii=False)):
+        if ROOT and (where(os.getcwd(), os.getcwd()) or fold(ROOT) in fold(json.dumps(d, ensure_ascii=False))):
             print(f"Memex guard: couldn't check this call ({type(e).__name__}: {e}); blocked to be safe.", file=sys.stderr)
             sys.exit(2)
     sys.exit(0)

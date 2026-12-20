@@ -244,6 +244,11 @@ prefix_rule(
     justification = "Memex never publishes, pushes or deletes through these; see AGENTS.md",
 )
 prefix_rule(
+    pattern = ["gh", "repo", "create"],
+    decision = "forbidden",
+    justification = "Memex never publishes, pushes or deletes through these; see AGENTS.md",
+)
+prefix_rule(
     pattern = ["gh", "repo", "delete"],
     decision = "forbidden",
     justification = "Memex never publishes, pushes or deletes through these; see AGENTS.md",

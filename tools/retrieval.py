@@ -6,6 +6,7 @@ from pathlib import Path
 import memexlib as ml
 from markdown_notes import HEADING, INLINE, prose, spans
 from memexlib import LINK, as_list, frontmatter, iter_files, norm_heading, rel
+from secretscan import redact
 
 SCOPES = {"default": ["wiki", "inbox"], "wiki": ["wiki"], "inbox": ["inbox"], "raw": ["raw"], "journal": ["journal"],
           "notes": ["notes"], "all": ["wiki", "raw", "journal", "notes", "inbox", "outputs"]}
@@ -770,4 +771,4 @@ def snippet(doc, terms, versions=()) -> str:
         hit = (dedicated, together, bool(together and section & matches), sum(t in ws for t in terms) + bool(versions))
         if hit > score:
             best, score = line.strip(), hit
-    return best[:160]
+    return redact(best)[0][:160]

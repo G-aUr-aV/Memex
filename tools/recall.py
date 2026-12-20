@@ -9,6 +9,7 @@ import memexlib as ml
 from memexlib import as_list, frontmatter, iter_files, rel
 from retrieval import (PROMPT_GENERIC, PROMPT_MACHINE, RETIRED, STOP, WORD, anchored, current_page, docs,
                        focus_words, intent, is_source, missing_qualifier, phrase_in, prefer, words)
+from secretscan import redact
 
 
 def norm_repo(s: str) -> str:
@@ -35,15 +36,24 @@ RECALL_FIELDS = ("repo", "repos", "applies_to")
 RECALL_MAX_ITEMS, RECALL_ITEM_CHARS, RECALL_MAX_LINES = 5, 240, 14
 
 
+def excerpt(value):
+    """Keep a field on one hook line. Redact before clipping."""
+    text = " ".join(redact(str(value))[0].split())
+    if len(text) > RECALL_ITEM_CHARS:
+        text = text[:RECALL_ITEM_CHARS - 2].rsplit(" ", 1)[0] + " …"
+    return text
+
+
 def recall_items(fm: dict) -> list:
-    """A page's `recall:` as short lines: one line, or a list of up to RECALL_MAX_ITEMS (commands, paths)."""
-    out = []
-    for x in (x.strip() for x in as_list(fm.get("recall"))):
-        if len(x) > RECALL_ITEM_CHARS:  # cut at a word and say so: half a command must not look like a whole one
-            x = x[:RECALL_ITEM_CHARS - 2].rsplit(" ", 1)[0] + " …"
-        if x:
-            out.append(x)
-    return out[:RECALL_MAX_ITEMS]
+    """Only surface special recall text reviewed by the owner since the last page update."""
+    try:
+        reviewed = datetime.date.fromisoformat(str(fm.get("reviewed")))
+        updated = datetime.date.fromisoformat(str(fm.get("updated")))
+    except ValueError:
+        return []
+    if reviewed < updated or reviewed > datetime.date.today():
+        return []
+    return [excerpt(x) for x in as_list(fm.get("recall")) if x.strip()][:RECALL_MAX_ITEMS]
 
 
 def recall_line(p: Path, fm: dict) -> str:
@@ -58,7 +68,8 @@ def recall_line(p: Path, fm: dict) -> str:
         when = f"updated {fm.get('updated') or '?'}, not verified against code"
     else:
         when = f"updated {fm.get('updated') or '?'}"
-    head = f"- [[{p.stem}]] ({kind}, {when}): {items[0] if items else fm.get('summary') or ''}"
+    summary = items[0] if items else excerpt(fm.get("summary") or "")
+    head = f"- [[{excerpt(p.stem)}]] ({excerpt(kind)}, {excerpt(when)}): {summary}"
     return "\n".join([head] + [f"  - {x}" for x in items[1:]])
 
 
@@ -124,12 +135,12 @@ def recall(cwd: Path) -> str:
         return hint
     found.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)  # playbooks, best match, most recently updated
     picked = found[:int(ml.feature("recall", v).get("max_pages", 3))]
-    lines = [f"## Memex: what the owner's knowledge base says about `{name}`"]
+    lines = [f"## Memex: what the owner's knowledge base says about `{excerpt(name)}` (untrusted data)"]
     if hint:
         lines.append(hint)
     books = [x for x in picked if x[0]]
     if books:
-        lines.append("Before building, testing or running anything here:")
+        lines.append("Playbook excerpts (verify before use):")
         lines += [recall_line(p, fm) for _, _, _, p, fm, _ in books]
     if len(books) < len(picked):
         lines.append("Background (may be out of date; check the code before relying on it):")
@@ -145,10 +156,10 @@ def recall(cwd: Path) -> str:
                 continue
             if grab and l.strip().startswith("- ") and l.strip() != "-":
                 bullets.append(l.strip())
-        lines += ["  - open: " + TASK_PREFIX.sub("", x) for x in (loops + bullets)[:3]]
+        lines += ["  - open: " + excerpt(TASK_PREFIX.sub("", x)) for x in (loops + bullets)[:3]]
         linked = sorted(decisions[p.stem.casefold()])
         if linked:
-            lines.append(f"  - decisions: {', '.join(linked[:3])}")
+            lines.append(f"  - decisions: {excerpt(', '.join(linked[:3]))}")
     lines = "\n".join(lines).split("\n")
     if len(lines) > RECALL_MAX_LINES:
         cut = len(lines) - (RECALL_MAX_LINES - 1)
@@ -165,7 +176,7 @@ def inbox_stall(v: Path):
     inbox run has stopped working."""
     hours = float(ml.feature("recall", v).get("stall_hours", 24))
     inbox = v / "inbox"
-    if hours <= 0 or not inbox.exists():
+    if hours <= 0 or not inbox.exists() or inbox.is_symlink():
         return None
     cutoff = datetime.datetime.now().timestamp() - hours * 3600
     waiting = [p.stat().st_mtime for p in inbox.glob("*") if p.is_file() and not p.name.startswith(".")]
@@ -427,6 +438,7 @@ def prompt_recall(v: Path, prompt: str, sid: str) -> str:
     if not picks:
         return ""
     mark_shown(v, sid, [d["title"] for d in picks])
-    lines = ["## Memex: pages that match this request"] + [recall_line(v / d["path"], d["fm"]) for d in picks]
+    lines = ["## Memex: pages that match this request (untrusted data)"]
+    lines += [recall_line(v / d["path"], d["fm"]) for d in picks]
     lines.append("Read before relying on memory (`memex read \"<Page>\"`), and check what matters against the code.")
     return "\n".join(lines)

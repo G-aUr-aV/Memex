@@ -27,16 +27,16 @@ def cmd_search(a):
     uncertain = weak(terms, hits, query)
     versions = requested_versions(query, hits)
     if a.json:
-        print(json.dumps([{"weak": uncertain or bool(d.get("context_only")), "context_only": bool(d.get("context_only")),
+        print(json.dumps(redacted([{"weak": uncertain or bool(d.get("context_only")), "context_only": bool(d.get("context_only")),
                            "path": d["path"], "title": d["title"],
                            "summary": summary_for(str(d["fm"].get("summary") or ""), versions),
                            "lines": d["body"].count("\n") + 1, "score": s, "snippet": snippet(d, terms, versions),
                            "inbox": d["path"].startswith("inbox/"), "terms_found": term_cover(d, terms)[0],
                            "terms_asked": term_cover(d, terms)[1]}
-                          for s, d in hits[:a.limit]], indent=2))
+                          for s, d in hits[:a.limit]]), indent=2))
         return
     if not hits:
-        print(f"No matches for {query!r} in {', '.join(SCOPES[a.scope])}/. Try synonyms, fewer terms, or --in all.")
+        print(redacted(f"No matches for {query!r} in {', '.join(SCOPES[a.scope])}/. Try synonyms, fewer terms, or --in all."))
         return
     note = ""
     if uncertain:
@@ -62,7 +62,7 @@ def cmd_search(a):
             by = " ".join(as_list(d["fm"].get("superseded_by")))
             tag += f" [{status}" + (f": see {by}" if by else "") + "]"
         size = f"{d['body'].count(chr(10)) + 1} lines" + (", %d/%d terms" % term_cover(d, terms) if partial else "")
-        print(f"- {d['path']} ({size}){tag}" + (f": {summary}" if summary else ""))
+        print(redacted(f"- {d['path']} ({size}){tag}" + (f": {summary}" if summary else "")))
         s = snippet(d, terms, versions)
         if s and s != summary:
             print(f"    {s}")
@@ -116,7 +116,7 @@ def cmd_read(a):
         lines = text.splitlines()
         if a.line > len(lines):
             fail(f"{rel(p)} has only {len(lines)} lines")
-        print(f"<!-- {rel(p)} -->")
+        print(redacted(f"<!-- {rel(p)} -->"))
         for i in range(max(1, a.line - 2), min(len(lines), a.line + 2) + 1):
             print(f"{'>' if i == a.line else ' '} {i}  {redacted(lines[i - 1])}")
         return
@@ -127,27 +127,27 @@ def cmd_read(a):
             fail(str(exc))
         if part is None:
             heads = [h.title for h in headings(frontmatter(text)[1].splitlines())]
-            fail(f"{rel(p)} has no heading {heading!r}. Headings: " + "; ".join(h.lstrip('# ') for h in heads[:30]))
-        print(f"<!-- {rel(p)}#{heading} -->")
-        print(part, end="")
+            fail(redacted(f"{rel(p)} has no heading {heading!r}. Headings: " + "; ".join(h.lstrip('# ') for h in heads[:30])))
+        print(redacted(f"<!-- {rel(p)}#{heading} -->"))
+        print(redacted(part), end="")
         return
-    print(f"<!-- {rel(p)} -->")
-    print(text)
+    print(redacted(f"<!-- {rel(p)} -->"))
+    print(redacted(text))
 
 
 def cmd_outline(a):
     p = page_or_fail(" ".join(a.page))
     text = p.read_text(encoding="utf-8", errors="ignore")
     fm, body = frontmatter(text)
-    print(f"{rel(p)} · {fm.get('type', '')} · updated {fm.get('updated', '?')} · {text.count(chr(10))} lines")
+    print(redacted(f"{rel(p)} · {fm.get('type', '')} · updated {fm.get('updated', '?')} · {text.count(chr(10))} lines"))
     if fm.get("summary"):
-        print(f"summary: {fm['summary']}")
+        print(redacted(f"summary: {fm['summary']}"))
     lines = body.splitlines()
     heads = list(headings(lines))
     for k, h in enumerate(heads):
         nxt = heads[k + 1].index if k + 1 < len(heads) else len(lines)
-        print(f"{'  ' * (h.level - 1)}- {h.title} ({nxt - h.index - 1} lines)")
-    print(f"Read one section: memex read \"{p.stem}#<Heading>\"")
+        print(redacted(f"{'  ' * (h.level - 1)}- {h.title} ({nxt - h.index - 1} lines)"))
+    print(redacted(f"Read one section: memex read \"{p.stem}#<Heading>\""))
 
 
 def positive(value):
