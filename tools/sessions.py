@@ -246,12 +246,36 @@ MEMORY_CUE = re.compile(r"\b(?:memex|memorize|remember\s+(?:for|this|that|my))\b
                         r"[^\n]{0,60}\b(?:memory|wiki|knowledge base)\b", re.I)
 
 
-DECISION_CUE = re.compile(
-    r"\b(?:i (?:would )?prefer|i (?:chose|choose)|from now on|going forward|(?:always|never) (?:use|keep)"
+COMMITMENT = (
+    r"i (?:would )?prefer|i (?:chose|choose)|from now on|going forward|(?:always|never) (?:use|keep)"
     r"|keep (?:[\w-]+ ){0,5}(?:private|local-only|offline|read-only)"
     r"|(?:do not|don['’]t|never) (?:publish|disclose|share|expose|upload)"
+    r"|let['’]s (?:go with|switch|choose)")
+DECISION_CUE = re.compile(
+    rf"\b(?:{COMMITMENT}"
     r"|as (?:my|our|the) default|switch (?:back )?to|across (?:all |my )?projects|keep using"
-    r"|let['’]s (?:go with|switch|choose|use)|remember (?:this|that|my))\b", re.I)
+    r"|let['’]s use|remember (?:this|that|my))\b", re.I)
+
+# Reviewing past sessions can tolerate leads. Interrupting a live turn needs
+# stronger evidence, such as a direct choice at the start of a sentence.
+DIRECT_CHOICE = re.compile(rf"(?:^|[.!]\s+)(?:(?:ok(?:ay)?|yes|please)[, ]+)?(?:{COMMITMENT})\b", re.I)
+SKIP_CHOICE = re.compile(
+    r"\b(?:off[- ]the[- ]record|for now|this time|just for|only for|temporary|temporarily|maybe|unless|if|"
+    r"for this (?:run|task|session|example|demo|test)|"
+    r"save|store|capture|remember|forget|persist|retain|notes?|memory|memex|record|log|write|"
+    r"credentials?|password|secret|token|api[-_ ]?key)\b",
+    re.I)
+
+
+def decision_reminder(prompt):
+    """A fixed reminder only. Never reproduce, persist or classify the prompt as a settled fact."""
+    text = prompt.strip()
+    if (not text or len(text) > MAX_PROMPT_CHARS or not text[0].isalpha()
+            or any(c in text for c in "\n\r?<>[]{}`")
+            or not DIRECT_CHOICE.search(text) or SKIP_CHOICE.search(text) or redact(text)[1]):
+        return ""
+    return ("Memex reminder · If this settles a lasting decision, check for prior coverage. "
+            "Only if permitted, capture the missing non-sensitive detail and verify its inbox receipt.")
 
 
 def capture_title(cmd):

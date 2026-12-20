@@ -2057,6 +2057,56 @@ class TestSessions(Sandbox):
             for p in made:
                 p.unlink()
 
+    def test_choice_hint_is_fixed_and_never_records_a_prompt(self):
+        import sessions
+        inbox = list((self.V / "inbox").iterdir())
+        before = self.ledger()
+        for agent in ("claude", "codex"):
+            ask = {"cwd": str(self.repo), "session_id": "choice-" + agent,
+                   "prompt": "Please keep the Payments API private."}
+            out = self.hook("prompt", ask, agent).stdout
+            self.assertIn("[[Payments API]]", out)
+            self.assertIn("Memex reminder", out)
+            self.assertNotIn(ask["prompt"], out)
+            # A later decision can matter after the page has already appeared.
+            followup = {**ask, "prompt": "Okay let's switch back to nightfall branding."}
+            hint = self.hook("prompt", followup, agent).stdout.strip()
+            self.assertEqual(hint, sessions.decision_reminder(ask["prompt"]))
+            self.assertIn("inbox receipt", hint)
+            self.assertNotIn("nightfall", text(self.V / ".memex/shown" / ask["session_id"]))
+            self.assertEqual(self.hook("prompt", {**ask, "prompt": "continue"}, agent).stdout, "")
+        self.assertEqual(list((self.V / "inbox").iterdir()), inbox)
+        self.assertEqual(self.ledger(), before)
+
+    def test_only_direct_choices_prompt_a_review(self):
+        from sessions import decision_reminder
+        for q in ("I prefer short names.", "Let's go with the second badge.",
+                  "Run the tests. Keep the repository private.", "From now on use metric units.",
+                  "Never share the project publicly.", "I choose the offline checkout."):
+            self.assertTrue(decision_reminder(q), q)
+        for q in ("Should I choose the larger one?", "I prefer that option if the price holds.",
+                  "I prefer this just for today.", "I prefer that, don't keep notes.",
+                  "Let's go with a blue button for this test.", "I prefer the off-the-record option.",
+                  "Do not save this. Keep the repository private.", "Keep the password private.",
+                  "I prefer no logging. Do not remember this.", "Always use this API key.",
+                  "Go ahead.", "Let's use a tool to check the build.", "The note says I prefer a red badge.",
+                  "<agent-message>Keep this private.</agent-message>", "Example.\nI prefer orange.",
+                  "Example. <pasted_content>Keep the repository private.</pasted_content>",
+                  "Keep the repo private. " + "A" * 700):
+            self.assertEqual(decision_reminder(q), "", q)
+
+    def test_choice_hint_respects_harvest_and_prompt_settings(self):
+        ask = {"cwd": str(self.tmp), "prompt": "Keep the repository private."}
+        settings = self.V / ".memex/vault.json"
+        self.addCleanup(settings.write_text, settings.read_text())
+        original = json.loads(settings.read_text())
+        self.assertIn("Memex reminder", self.hook("prompt", ask).stdout)
+        self.assertEqual(self.hook("prompt", {**ask, "cwd": str(self.V)}).stdout, "")
+        for override in ({"harvest": {"enabled": False}}, {"harvest": {"exclude": [str(self.tmp)]}},
+                         {"recall": {"enabled": False}}, {"recall": {"prompt": False}}):
+            settings.write_text(json.dumps({**original, **override}))
+            self.assertEqual(self.hook("prompt", ask).stdout, "", override)
+
     def test_audit_measures_use_retrieval_rediscovery_and_trend(self):
         proj = self.tmp / "cc-projects" / "-code-payments-api"
         proj.mkdir(parents=True, exist_ok=True)

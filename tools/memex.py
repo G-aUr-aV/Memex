@@ -654,12 +654,22 @@ def cmd_hook(a):
     if a.event == "prompt":
         cfg = ml.feature("recall", v)
         if not inside(cwd) and cfg.get("enabled") and cfg.get("prompt", True):
+            prompt = str(payload.get("prompt") or "")
             try:
-                text = prompt_recall(v, str(payload.get("prompt") or ""), payload.get("session_id"))
+                text = prompt_recall(v, prompt, payload.get("session_id"))
             except Exception:
                 text = ""  # never get in the way of a prompt
             if text:
                 print(text)
+            try:
+                import sessions
+                reminder = sessions.decision_reminder(prompt)
+                if reminder:
+                    h = ml.feature("harvest", v)
+                    if h.get("enabled") and not sessions.excluded(str(cwd), h.get("exclude")):
+                        print(reminder)
+            except Exception:
+                pass  # reminder failure must not hide pages or block the turn
         return
     if a.event == "hermes":
         extra = payload.get("extra") or {}
