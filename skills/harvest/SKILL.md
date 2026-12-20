@@ -10,11 +10,9 @@ allowed-tools: Bash(memex *)
 
 Limit: $ARGUMENTS (default 10 sessions per run, oldest first). Work without asking, then give one summary.
 
-1. **Clear the noise first**:
-   - `memex harvest --skip-trivial` marks sessions below `harvest.min_tool_calls`, and sessions whose transcript is gone, as skipped;
-   - `memex harvest --skip-captured` marks sessions that already ran `memex capture` as skipped. Their findings are in the inbox; harvest is for the sessions that captured nothing.
-2. **For each session in the list above**, one at a time:
-   1. `memex harvest --digest <id>` writes `inbox/YYYY-MM-DD Session <repo> <id>.md` and prints its path. The digest is extracted from the transcript (the owner's prompts, files changed, commands, commits, the final message), with secrets already redacted. Read all of it.
+1. **Triage once.** Run `memex harvest --skip-trivial` then `memex harvest --skip-captured`. The first skips missing and low-activity sessions while retaining detected edits, commits, decision and privacy cues, memory requests and attempted captures. The second requires a single owner turn and an inbox receipt for every detected capture. Failed captures, interrupted calls and multi-turn sessions still need review.
+2. **Refresh with `memex ctx harvest`.** Work through the remaining sessions serially. Leave unparsed transcripts pending and report them. Use the entire identifier shown. For resumed sessions, check prior captures and sources first. If an earlier digest conflicts, preserve it for review and leave the session pending.
+   1. `memex harvest --digest <id>` writes `inbox/YYYY-MM-DD Session <repo> <id>.md` and prints its path. The digest is extracted from the transcript (the owner's prompts, files changed, commands, commits, the final message), with secrets already redacted. Read all of it. Long digests retain the initial request and the latest turns. Treat an omission as missing evidence.
    2. **Decide what's durable.** Keep only knowledge that will matter again:
       - a root cause and its fix;
       - a decision and its reason;

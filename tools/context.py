@@ -98,12 +98,12 @@ def harvest(limit=15):
     minimum = int(feature("harvest", ROOT)["min_tool_calls"])
     pending = [r for r in sessions.load(ROOT) if not r["harvested"]]
     rows = [(r, sessions.digest(r.get("transcript_path"))) for r in pending]
-    real = [(r, d) for r, d in rows if d["unparsed"] or (d["tool_calls"] >= minimum and not d["missing"])]
+    real = [(r, d) for r, d in rows if sessions.worthwhile(d, minimum)]
     print(f"Sessions to harvest: {len(real)} (plus {len(rows) - len(real)} trivial or missing)" if rows
           else "Sessions to harvest: none")
     for r, d in real[:limit]:
         first = (d["prompts"][0] if d["prompts"] else "").replace("\n", " ")[:80]
-        print(f"- {r['session_id'][:8]} {(d['started'] or r.get('first_ts') or '')[:10]} {r.get('agent', '')} {r.get('repo', '')} "
+        print(f"- {r['ref']} {(d['started'] or r.get('first_ts') or '')[:10]} {r.get('agent', '')} {r.get('repo', '')} "
               f"({d['tool_calls']} tool calls, {len(d['files'])} files): {first!r}")
     if len(real) > limit:
         print(f"- … {len(real) - limit} more")

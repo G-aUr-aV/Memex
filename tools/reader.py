@@ -9,7 +9,8 @@ import sys
 import memexlib as ml
 from markdown_notes import headings, section
 from memexlib import as_list, fail, frontmatter, iter_files, rel
-from retrieval import LONG_PAGE, RETIRED, SCOPES, docs, fold_covered, search, snippet, term_cover, weak
+from retrieval import (LONG_PAGE, RETIRED, SCOPES, docs, fold_covered, requested_versions, search, snippet,
+                       summary_for, term_cover, weak)
 
 
 def cmd_search(a):
@@ -23,9 +24,13 @@ def cmd_search(a):
     folded = 0
     if not a.all_sources:
         hits, folded = fold_covered(hits)
+    uncertain = weak(terms, hits, query)
+    versions = requested_versions(query, hits)
     if a.json:
-        print(json.dumps([{"path": d["path"], "title": d["title"], "summary": str(d["fm"].get("summary") or ""),
-                           "lines": d["body"].count("\n") + 1, "score": s, "snippet": snippet(d["body"], terms),
+        print(json.dumps([{"weak": uncertain or bool(d.get("context_only")), "context_only": bool(d.get("context_only")),
+                           "path": d["path"], "title": d["title"],
+                           "summary": summary_for(str(d["fm"].get("summary") or ""), versions),
+                           "lines": d["body"].count("\n") + 1, "score": s, "snippet": snippet(d, terms, versions),
                            "inbox": d["path"].startswith("inbox/"), "terms_found": term_cover(d, terms)[0],
                            "terms_asked": term_cover(d, terms)[1]}
                           for s, d in hits[:a.limit]], indent=2))
@@ -34,9 +39,12 @@ def cmd_search(a):
         print(f"No matches for {query!r} in {', '.join(SCOPES[a.scope])}/. Try synonyms, fewer terms, or --in all.")
         return
     note = ""
-    if partial and weak(terms, hits):
+    if uncertain:
         found, asked = term_cover(hits[0][1], terms)
-        note = (f" (no page has every term; the closest has only {found} of {asked}, so this may not be in Memex: "
+        prefix = "no page has every term; " if partial else ""
+        reason = (f"the closest has only {found} of {asked}" if found < asked
+                  else "the matching words may refer to separate facts")
+        note = (f" ({prefix}{reason}, so this may not be in Memex: "
                 "check the summaries before relying on these)")
     elif partial:
         note = " (no page has every term; showing partial matches)"
@@ -45,15 +53,17 @@ def cmd_search(a):
             if folded else "")
     print(f"{len(hits)} match(es){note}{fold}; showing {min(len(hits), a.limit)}{more}:")
     for _, d in hits[:a.limit]:
-        summary = str(d["fm"].get("summary") or d["fm"].get("why") or "")
+        summary = summary_for(str(d["fm"].get("summary") or d["fm"].get("why") or ""), versions)
         tag = " [inbox: captured, not compiled or reviewed yet]" if d["path"].startswith("inbox/") else ""
+        if d.get("context_only"):
+            tag += " [named page, partial context only]"
         status = str(d["fm"].get("status") or "")
         if status in RETIRED:
             by = " ".join(as_list(d["fm"].get("superseded_by")))
             tag += f" [{status}" + (f": see {by}" if by else "") + "]"
         size = f"{d['body'].count(chr(10)) + 1} lines" + (", %d/%d terms" % term_cover(d, terms) if partial else "")
         print(f"- {d['path']} ({size}){tag}" + (f": {summary}" if summary else ""))
-        s = snippet(d["body"], terms)
+        s = snippet(d, terms, versions)
         if s and s != summary:
             print(f"    {s}")
     print(f"Next: memex read \"<Page>\". For pages over {LONG_PAGE} lines, memex outline \"<Page>\" first, then "

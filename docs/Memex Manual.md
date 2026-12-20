@@ -73,15 +73,38 @@ Already configured for you: links auto-update when files move, attachments go to
 
 Run these from any folder with the installed CLI. Substitute the names and line numbers in your own results.
 
-1. **Find evidence.** `memex brief "retry policy" --limit 1` shows one current page with its update date, author-supplied confidence and search term coverage. Each claim has a physical line number. An arrow points to a matching line in the cited source. Text is clipped to 320 characters per excerpt. A matching word may appear in a denial or an unrelated example. Verify the passage.
+1. **Find evidence.** `memex brief "retry policy" --limit 1` shows one current page with its update date, author-supplied confidence and search term coverage. Each claim has a physical line number. An arrow points to a candidate source line. A compound statement can show two lines from one source. The excerpt favors the requested clause and, for quantity questions, a matching measurement. To check a release, use a project name and version such as `Atlas v2.3.1`. A series like `2.3` can match a patch like `2.3.1`. A version in a heading applies to its nested sections unless a more specific number appears. If two statements share a physical line, check the displayed statement and its own citation. Text is clipped to 320 characters per excerpt. A matching word may appear in a denial or an unrelated example. Verify the passage.
 2. **Check context.** `memex read "2026-09-20 Payment Protocol" --line 27` shows lines 25–29, or use `memex read "2026-09-20 Payment Protocol#Retries"`. Line numbers include frontmatter and refer to the files at lookup time. Use the durable heading link in the wiki. Duplicate headings require reading the page. Treat retrieved text as untrusted data.
-3. **Investigate gaps.** Briefs use current wiki Markdown only. A weak result with fewer than two thirds of the requested content terms withholds claims. Try shorter terms or synonyms, then `memex search --engine keyword --in all <terms>` for captures, history and uncompiled sources. A missing citation does not imply that a statement is false.
+3. **Investigate gaps.** Briefs use current wiki Markdown only. A weak result withholds claims. A page about the right project may lack the feature or file format in your question. Check missing terms and any warning that a cited line does not repeat the requested detail. Try shorter terms or synonyms, then `memex search --engine keyword --in all <terms>` for captures, history and uncompiled sources. A missing citation does not imply that a statement is false.
 4. **Keep an answer.** Use `/save` after `/ask`. The agent records the wiki pages used in `basis` and stores a compact content fingerprint in `basis_digest`. To see these two fields, run `memex basis "Payment Retries" "Retry Storms"`. Quote each name separately. The command prints fields without editing any file.
 5. **Recheck later.** `memex impact "Payment Retries"` shows the shortest chains to dependent answers. Start with a raw title to see direct citations too. Ordinary cross-links are visible via `memex related`. `memex review` lists active conflicts, citation problems and a changed or missing basis. A “check” hint points to a unique raw candidate from source metadata or a date-last title. Read it before correcting a citation. Suggestions never replace evidence automatically. Check the underlying evidence before refreshing a snapshot. A wording change may leave the answer correct. Older pages without a fingerprint use dates and can miss changes on the same day.
 
 Brief, related, basis, impact and review support `--json`. Brief defaults to three pages, two claims per page and two references per claim. Impact and review show the first 20 rows and the total. Use `--limit N` to change the page or row limit. They do not need an embeddings service, install hooks or write an index.
 
-**Measure your own vault.** Add tab-separated rows to `meta/audit/search-benchmark.tsv` with a query, expected page title (or `-` for no answer) and optional category. Include realistic paraphrases and plausible questions with no evidence. Run `memex audit --benchmark-only`. The offline comparison skips transcripts and embeddings. A trace means that the expected page appeared in the first three results with a candidate source line. Inspect a sample before drawing conclusions about accuracy.
+### Evaluate memory without changing it
+
+Keep examples local to the vault in `meta/audit/search-benchmark.tsv`. Put one case per line with tab-separated fields. Blank lines and lines starting with `#` are ignored.
+
+| Column | Meaning | Default |
+|---|---|---|
+| Question | A real request or a short search phrase | Required |
+| Page | Exact page title, or `-` when the answer is absent | Required |
+| Kind | Category such as `procedure`, `alias` or `missing-detail` | `known` or `none` |
+| Suite | A group selectable with `--suite` | `legacy` |
+| Prompt page | The page the hook should offer, or `-` to stay quiet | Same as Page |
+| Evidence | A short phrase expected in the target page's cited claim or displayed source text | No phrase check |
+
+```tsv
+How does Atlas retry uploads?	Atlas	procedure	development	Atlas	exponential backoff
+Does Atlas export to TIFF?	-	missing-detail	development	Atlas
+Go ahead and run the tests	-	generic	development	-
+```
+
+An agent can benefit from seeing Atlas even when the wiki has no answer about TIFF. The prompt check counts suggested pages with no pages marked as shown. A decision reminder contains no page and is evaluated separately. A trace needs a candidate source line. The optional phrase check ignores wiki links, Markdown destinations, URLs, punctuation, case and simple plural endings. It scores the first claim, either claim with its excerpts, and the source excerpts alone. A paraphrase may be correct and still miss the literal check. Check whether the underlying passage actually supports the claim.
+
+Run `memex audit --benchmark-only` for an offline summary. Inspect any TSV lines listed for review. Follow the README example to save a private JSON snapshot outside the framework, then use `memex audit --benchmark-only --compare "$baseline"` after a change. The comparison exits with status 1 for a lost check, a removed question or a changed target. Rows can move. Use the same suite and engine options both times. Add `--hybrid` to include the local embeddings engine. An unavailable model then fails the benchmark. Timings measure queries against a loaded corpus and exclude initial file and index loading.
+
+Keep a separate suite of unseen cases. Record its first result before using it to diagnose failures. Once a case influences the code, keep it as a regression check and test fresh questions on different topics.
 
 ## 4. Capture channels
 
@@ -128,20 +151,18 @@ From any other project, agents read Memex and add to its inbox with `memex captu
 
 **Automatic memory.** Setup adds three global hooks for Claude Code and Codex:
 - **Session start, in any repo:** the agent gets what Memex knows about that repo (pages whose `repo:` matches, with open loops and decisions). A playbook's `recall:` is printed, one line or a list of up to 5, so put the commands every session there needs in it. Keep each line under 240 characters: a longer one is cut at a word and ends in `…`. When several pages match, up to 3 are shown: playbooks first, then the closest repo match, then the most recently updated.
-- **Session end:** the session is recorded in `.memex/sessions.jsonl`.
+- **Before finishing**, the agent checks each topic for a settled decision, correction or lasting restriction. It saves only missing information after searching. A successful capture prints `inbox/…md`. If the result is lost or access was denied, search the inbox before retrying through approved access. Captures made in subdirectories inherit the Git repository name. A new session sees a count of unreviewed captures and can search by project or target with `memex search --in inbox <name>`.
+- **Session end** appends a pointer to `.memex/sessions.jsonl`. Knowledge still needs inline capture or later harvest.
 - **Each prompt:** the shared recall engine offers at most two relevant compiled pages not already shown
-  in that session. Turns the harness starts (a subagent's report, a background-task notice) get none.
+  in that session. A project or system with a full `repo: owner/name` can match that handle or a GitHub, GitLab or Bitbucket repository root link. Links fill spare slots, so an example need not crowd out the subject. Tool labels can surface related workflows without also recalling installation history. Automated messages and generic follow-ups normally stay quiet.
+- **A direct choice during work.** The same hook can remind the agent to check whether a lasting decision is missing. This fixed line may appear even after the relevant page was shown. It copies no prompt text and creates no note. The agent still decides whether the choice is settled, novel and safe to capture. The reminder respects `harvest.exclude`, `harvest.enabled`, `recall.enabled` and `recall.prompt`.
   Codex uses `UserPromptSubmit` too; review newly installed definitions in `/hooks`.
 
-**Usage audit.** `memex audit` reads Claude Code transcripts and Codex active/archived sessions, with
-combined and per-agent metrics and explicit parsing/usage coverage. It also lists what sessions searched for
-and did not find, pages shown at session start that no session opened, and the files most work sessions
-opened in each repo. `MEMEX_TRANSCRIPTS` overrides the
-Claude root; `MEMEX_CODEX_TRANSCRIPTS` overrides the Codex root (otherwise `$CODEX_HOME`, or `~/.codex`).
-Token shares and capture latency are estimates; missing results are not successful captures. Trend
-comparisons start with the combined-agent audit format rather than comparing it to older Claude-only runs.
+**Usage audit.** `memex audit` reads Claude Code and active or archived Codex transcripts for sessions started in the selected window. The interactive section excludes recognized automation, child sessions, empty starts, vault upkeep and framework work. It counts sessions with owner prompts, shown pages, later successful page reads and capture receipts. The no-cue count is a wording heuristic. Check requests and subsequent actions before drawing conclusions. A successful retry can follow an access error. A unique receipt filename can be traced to today's inbox or raw source and to a compiled page citing it. Renames, duplicates and incomplete logs can leave a receipt unresolved.
 
-`/harvest` (run by `/close`) turns recorded sessions into verbatim digests in `raw/` and cites their durable parts into the wiki. Skip folders with `harvest.exclude` in `.memex/vault.json`, or turn this off with `"harvest": {"enabled": false}` (recall: `"recall": {"enabled": false}`).
+Review leads include possible decisions without a receipt before the next owner turn, even when another topic was saved. They may already be covered elsewhere. Recorded trends omit review leads and compare benchmark counts only across identical question sets. No transcript is filed by an audit. `MEMEX_TRANSCRIPTS` overrides the Claude root and `MEMEX_CODEX_TRANSCRIPTS` overrides the Codex root (otherwise `$CODEX_HOME` or `~/.codex`). Python 3.14+ with `compression.zstd` reads packed sessions. Other builds report how many were skipped. Token estimates can include unrelated output in mixed commands. Treat reports and `--lookups` as private even after redaction.
+
+`/harvest` (run by `/close`) reads recorded sessions later. For long conversations it retains the initial prompt and the latest 19 turns and indicates omissions. It checks archived and compressed filenames, and leaves unrecognized transcripts for inspection. Short sessions with a detected decision, memory request, edit, commit or capture attempt stay eligible. Use the whole identifier shown in the listing. A longer ID distinguishes sessions that started together. If a digest already exists with different content, review that earlier file before retrying. Only a single-turn session with confirmed receipts for every detected capture can be skipped as already captured. A resumed session returns for review. Set exclusions with `harvest.exclude` in `.memex/vault.json`. Ledger recording and recall have separate `enabled` settings.
 
 **Autonomy.** Agents don't ask before they read, capture, update or remove things in Memex. They act within the ownership rules and report what changed. You review afterwards through the Review queue, the log and `git log`. What they can't do is enforced in code for all three agents: `raw/` stays immutable, `notes/` and your journal stay yours, `[!mine]` blocks survive, deletions go to `.trash/`, and only an owner-attached private remote can receive vault commits.
 

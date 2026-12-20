@@ -17,6 +17,10 @@ Window and options: $ARGUMENTS. The default is the last 14 days, judging 8 looku
    - *Briefs*. Check whether source lines actually support the answer on a sample. Report retrieval, traceability and judged support separately. Include known gaps as no-answer cases in the benchmark.
    - *Hybrid search, same queries* (when present): hybrid is worth making the default only if it finds queries the keyword line misses, loses none the keyword line finds, answers no more no-answer queries, and its p95 stays within what the owner accepts.
 
+   - *Interactive sessions*. Separate owner work from empty starts, scheduled runs and child sessions. Check the owner's wording around apparent unassisted saves and lookups. A cue is a heuristic. Separate attempts, refusals, retries, receipts, raw sources and citation links. A session-end pointer does not store a finding.
+   - *Review leads*. Check possible decision turns as well as sessions with unrecovered writes or substantive changes. A different capture in the same thread can mask a missed topic. Check whether the knowledge already exists, remains true and would help later. Never treat every uncaptured session as a miss. Keep transcripts private.
+   - *Regression checks*. Preserve the original cases. Add common paraphrases, corrections, missing details and quiet prompts to the private TSV. Freeze a fresh suite before evaluating. Compare per case with `memex audit --benchmark-only --compare <baseline.json>` using the same engine, suite and corpus. Report the first result separately from later tuning. Once inspected, a suite is regression coverage.
+
 2. **Judge a sample of real lookups.** The numbers can't tell whether a lookup helped.
    - `memex audit <window> --lookups` lists every `memex search`, `memex brief` and `memex read` with its output, and the transcript path and tool id.
    - Pick up to N, spread across sessions and repos, not N from one session.

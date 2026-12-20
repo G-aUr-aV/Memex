@@ -16,7 +16,7 @@ memex impact "Payment Retries"
 memex review
 ```
 
-A brief pairs up to two statements per page with candidate lines from the cited raw or journal section. Open a line to see its neighbors. Impact follows actual citations and declared dependencies. Review flags conflicts, broken evidence and saved answers whose inputs changed. These commands work offline and accept no instructions from source text.
+A brief pairs up to two statements per page with candidate lines from the cited raw or journal section. For a release question, include the project and version. Search previews and briefs check version numbers as a whole, so 4.1 and 4.10 stay distinct. Open a line to see its neighbors. Impact follows actual citations and declared dependencies. Review flags conflicts, broken evidence and saved answers whose inputs changed. These commands work offline and accept no instructions from source text.
 
 **Inside an agent**, use `/ask` to investigate, then `/save` when an answer deserves a permanent page. The saved answer carries a snapshot of its inputs. Its sources stay readable even if you stop using Memex. See [how the retrieval design was chosen](docs/Design%20Rationale.md#what-we-borrowed-and-what-we-left-out).
 
@@ -187,7 +187,7 @@ Symptom: test_invoice_due_date fails after 18:30 IST. Cause: date.today() vs UTC
 EOF
 inbox/2026-09-30 Flaky Test Was a Timezone Bug.md
 ```
-The next `/inbox` or `/close` compiles it into the wiki. Even without a capture, the session is recorded when it ends, and `/harvest` picks it up (see [Automatic memory](#automatic-memory)).
+The next `/inbox` or `/close` compiles it into the wiki. The end hook records a pointer. Recovering other findings requires a later `/harvest` run (see [Automatic memory](#automatic-memory)).
 
 **5. Check the history.** Every operation is one local commit by the vault's own identity:
 
@@ -227,26 +227,35 @@ sequenceDiagram
 
 - **Recall at session start**:
   - works in any repo whose project or system page has `repo:` (git remote `owner/name` or folder name);
-  - prints at most 15 lines, and nothing at all when there's no match;
+  - prints at most 15 lines. If a project has pending captures, a count points the agent to `memex search --in inbox <repo or page name>`. Unreviewed text stays out of the hook.
   - when several pages match, shows up to `recall.max_pages` (3): playbooks first, then the closest repo match, then the most recently updated. A `recall:` line over 240 characters is cut at a word and ends in `…`, and a block over the line budget says how many lines were cut, so a cut command never looks complete.
 - **Session ledger at session end**:
   - records which session ran where, without a model call and in well under a second;
   - skips vault sessions and the folders listed in `harvest.exclude`.
 - **Recall on each prompt**: the same `UserPromptSubmit` handler in Claude Code and Codex offers up to
-  two relevant compiled pages and suppresses pages already shown in that session; turns the harness
-  starts, such as a subagent's report, get none. Codex requires review
-  of new hook definitions in `/hooks`; setup preserves that trust boundary.
-- **`memex audit`** reads both agents' local transcripts, with combined and per-agent metrics, and lists leads
-  to check: queries that found nothing, recalled pages nobody read afterwards, and each repo's most-opened files.
-  A recalled page counts as read only when `memex read` printed it after it was shown, and text taken from
-  transcripts is redacted in the terminal, `--json` and the saved report. Codex direct
-  shell calls, code-mode wrappers, asynchronous results and token usage are normalized without executing
-  transcript text. Coverage and incomplete calls are reported; token shares are estimates. See
-  [Claude Code and Codex parity](docs/Codex%20Parity.md) for the implementation and validation plan.
-- **`/harvest`**:
-  - writes a digest of each worthwhile session. The digest is each turn's prompt and the agent's answer, plus the files, commands and commits, all extracted verbatim from the transcript with secrets redacted, never summarized;
-  - files it as a raw source and compiles only what lasts: root causes, decisions, gotchas, commands that worked, your stated preferences;
-  - skips trivial sessions (`harvest.min_tool_calls`).
+  two relevant compiled pages and suppresses pages already shown in that session. It can recognize
+  a repository by its full handle or root link. A subagent's report gets no suggestions. Codex requires review
+  of new hook definitions in `/hooks`. Setup preserves that trust boundary.
+- **Decisions during work.** A brief, direct choice or standing constraint can prompt the agent to check for a missing fact even after it has seen the project page. The reminder is fixed text. It neither copies the prompt nor saves a note. It respects disabled prompts, disabled harvest and excluded folders.
+- **Capture while the evidence is available.** Before finishing, the agent checks each settled topic for a decision, correction or lasting constraint. It searches first and adds only the missing detail. A successful `memex capture` prints an inbox path. The default project follows the Git root even from a subfolder.
+- **`/harvest`** reviews the ledger later. Digests keep the initial goal and the most recent turns, with redaction before clipping. Only a single-turn session with receipts for every detected capture qualifies for `--skip-captured`. A resumed thread returns to the queue. IDs expand as needed to distinguish sessions started together.
+
+### Measure memory on your own work
+
+`memex audit --days 14` follows interactive sessions from automatic suggestions to later reads, capture attempts, receipts, raw files and compiled pages. It flags unconfirmed writes and turns with decision wording but no receipt. Check later coverage before treating a lead as a missed save. A link alone cannot tell you whether the page helped. Reports include parsing limits. Compressed Codex sessions need Python with `compression.zstd` (3.14+).
+
+Keep private questions in the vault's `meta/audit/search-benchmark.tsv`. The first two columns are the question and expected page, or `-` for no answer. Optional columns specify category, suite, expected prompt suggestion (`-` for silence), and a phrase to find in cited evidence. The [manual](docs/Memex%20Manual.md) explains how to judge the results.
+
+```bash
+memex audit --benchmark-only --suite legacy
+umask 077
+baseline=$(mktemp "$HOME/memex-before.XXXXXXXX")
+memex audit --benchmark-only --json > "$baseline"
+# After a change, fail on any lost check, removed case or changed target.
+memex audit --benchmark-only --compare "$baseline"
+```
+
+The summary points to TSV lines that warrant review. Store baseline files privately outside the framework. Benchmark mode skips transcript access and writes. It works offline by default. Add `--hybrid` to both comparison commands to include the local model and require it to respond.
 
 Settings live in `.memex/vault.json` (`recall`, `harvest`, `backup`, `search`).
 
@@ -255,7 +264,7 @@ Settings live in `.memex/vault.json` (`recall`, `harvest`, `backup`, `search`).
 2. Compare on your own vault before switching: add queries to `meta/audit/search-benchmark.tsv` (`query<TAB>page title<TAB>kind`, with `-` as the page for a query the wiki can't answer), and `memex audit` reports both engines' top-1 and top-3 hits, no-answer queries answered anyway, and median and p95 time. Try one query with `memex search --engine hybrid <terms>`.
 3. If hybrid finds what keywords miss, loses nothing and is fast enough, set `"search": {"engine": "hybrid"}` in `.memex/vault.json`.
 
-Whenever the model can't be reached, returns invalid embeddings, or the vector index is out of date, search says so on stderr and returns the keyword results. Exact titles and aliases still come first, superseded and archived pages go below current ones, and when even the best page has under half of the query's terms the result says the query may not be in Memex. Recall and the capture duplicate gate always use keywords.
+Whenever the model can't be reached, returns invalid embeddings, or the vector index is out of date, search says so on stderr and returns the keyword results. Exact titles and aliases still come first, superseded and archived pages go below current ones, and a warning flags weak matches or a missing qualifier. A named page shown for context may lack the requested detail. Recall and the capture duplicate gate always use keywords.
 
 ## How it works
 
@@ -345,7 +354,7 @@ Works the same in every agent, in any folder, and in your shell.
 | `memex impact "<page>" [--json]` | Follow citations from a source and basis links from pages to saved answers. |
 | `memex review [--limit N] [--json]` | List conflicts, citation problems and changed inputs. Defaults to 20 rows, as does impact. |
 | `memex basis "<page>" "<another page>" [--json]` | Print stable frontmatter for a saved answer. |
-| `memex audit --benchmark-only [--json]` | Compare keyword search with briefs offline using your own questions. |
+| `memex audit --benchmark-only [--json]` | Compare discovery, prompt suggestions, cited evidence and no-answer cases on your own questions. |
 | `memex search <terms> [--in all] [--json] [--engine keyword\|hybrid]` | BM25-ranked search: title and aliases first, then summary, headings, body (`--in all` adds raw sources, journal, notes); `hybrid` also ranks wiki pages by meaning (see *Hybrid search*) |
 | `memex read "<Page>"` · `memex read "<Page>#<Heading>"` | a page by name, `[[link]]`, alias or path, or just one section |
 | `memex outline "<Page>"` · `memex related "<Page>"` | headings with sizes · backlinks, outlinks, cited sources and pages citing the same sources |
@@ -420,7 +429,7 @@ Memex/  (the framework)
 ├── hooks/         guard.py
 ├── tools/         memex.py · vault.py · remote.py · memexlib.py · sessions.py · build_index.py · lint.py
 │                  reader.py · retrieval.py · markdown_notes.py · knowledge.py · brief.py · recall.py
-│                  audit.py · audit_codex.py · vectors.py · context.py · precommit.py · secretscan.py · integrate.py · test_memex.py · setup-qmd.sh · memex.SKILL.md
+│                  audit.py · audit_codex.py · memory_audit.py · evaluation.py · vectors.py · context.py · precommit.py · secretscan.py · integrate.py · test_memex.py · setup-qmd.sh · memex.SKILL.md
 ├── templates/     page templates (rendered into the vault's meta/templates/)
 ├── seed/          what a new vault starts with: Home, hot, log, .obsidian, dashboards, .memex/local.md
 ├── docs/          Architecture · Design Rationale · Memex Manual · Changelog
