@@ -42,13 +42,19 @@ def current_page(doc):
         if not ranges:
             doc["current"] = None
         else:
+            last = len(ranges) == 1 and ranges[0][1] == len(lines)
+            tail = body_fields("".join(lines[ranges[0][0]:])) if last else None
             for start, end in ranges:
                 lines[start:end] = [None] * (end - start)
             text = "".join(line for line in lines if line is not None)
             body = "".join(line if line is not None else "\n" for line in lines)
             removed = {doc["offset"] + i + 1 for i, line in enumerate(lines) if line is None}
+            if tail:  # Timeline last, as templates put it: its words end the page's, so slice instead of re-reading
+                fields = {k: doc["fields"][k][:len(doc["fields"][k]) - len(tail[k])] for k in tail}
+            else:
+                fields = body_fields(text)
             doc["current"] = dict(doc, body=body, embedding_body=text, timeline_lines=removed,
-                                  fields={**doc["fields"], **body_fields(text)})
+                                  fields={**doc["fields"], **fields})
     return doc["current"] or doc
 
 
@@ -96,14 +102,14 @@ STOP = set("a an the and or of in on to for by is are was with from vs via it it
            "what when".split())
 
 
-QUESTION = set(words("do did does we our i my me can could should would will please tell about where which who "
-                     "have has had know whether actually after before instead many"))
+QUESTION = set(words("do did does we our i my me can could should would will please tell say said about where which "
+                     "who have has had know whether actually after before instead many"))
 
 # A request for background can put a title at either end of a sentence. These
 # terms are disposable only *outside* an intact name, never inside a detail query.
 BACKGROUND = set(words("what tell remind remember know explain describe summarize catch refresh overview "
                        "summary context background notes information details info refresher recap "
-                       "written wrote documented recorded discussed learned captured saved"))
+                       "written wrote documented recorded discussed learned captured saved say said"))
 FRAMING = BACKGROUND | QUESTION | set(words(
     "you your us please hey just s a an the of in on to for is are was were it with about regarding any some "
     "anything everything briefly short quick brief up speed give get show teach need want like memory"))
@@ -118,6 +124,7 @@ def subject_query(query, corpus):
     """Reduce pure requests for background to the longest complete title or alias.
     Unknown terms, new constraints and comparisons must survive unchanged.
     """
+    query = unaddressed(query)
     trimmed = COURTESY.sub("", query)
     if trimmed and trimmed != query:
         original = words(query)
@@ -179,6 +186,42 @@ def focus_words(seq):
         if (b == "t" and a in NEGATIVE_AUX) or (b == "s" and a in {"what", "where", "who", "how", "it"}):
             ignore.update((i, i + 1))
     return [w for i, w in enumerate(seq) if i not in ignore and w not in STOP and w not in QUESTION]
+
+
+TOOL_NAME = "memex"  # what owners call the store itself
+CLAUSE_BREAK = re.compile(r"[:;,()\[\]{}!?\"\n]|\.\s|\s[-–—]\s")  # between two words
+
+
+def unaddressed(query):
+    """Drop the store's own name where it says where to look, not what about ("check memex: X", "what does memex say
+    about X"): it opens its clause, after at most one word besides framing, and no content word follows. Later in a
+    sentence ("adding notes to Memex"), in a path, before a content word ("memex hybrid search") or with nothing
+    specific left, it names the subject."""
+    spans = list(WORD.finditer(query))
+    framing = FRAMING | STOP
+    drop = []
+    for i, m in enumerate(spans):
+        if m[0].lower() != TOOL_NAME or "/" in query[max(0, m.start() - 1):m.end() + 1]:
+            continue
+        start = i
+        while start and not CLAUSE_BREAK.search(query[spans[start - 1].end():spans[start].start()]):
+            start -= 1
+        # shortcut: a verb acting on the tool itself ("install memex on …") also reads as an address; tell verbs apart
+        # if real prompts show it.
+        if sum(stem(s[0].lower()) not in framing for s in spans[start:i]) > 1:
+            continue
+        if i + 1 < len(spans):
+            gap = query[m.end():spans[i + 1].start()]
+            if gap in ("'", "’") or ((not gap.strip() or gap in ("-", "_", "."))
+                                     and stem(spans[i + 1][0].lower()) not in framing):
+                continue
+        drop.append(m)
+    rest = query
+    for m in reversed(drop):
+        rest = rest[:m.start()] + rest[m.end():]
+    if not drop or not set(focus_words(words(rest))) - PROMPT_GENERIC:
+        return query
+    return rest.strip(" \t,:;-–—")
 
 
 def phrase_in(seq, name) -> bool:
@@ -264,15 +307,20 @@ def detail_present(doc, detail):
     return any(term_cover(doc, related_forms(w))[0] for w in detail)
 
 
-def missing_qualifier(query, vocabulary, *, named=False):
+def missing_qualifier(query, vocabulary, *, named=False, names_only=False):
     """A missing product, format or modifier can change the subject entirely.
-    Require the name in 'export to FORMAT' and the middle word in 'offline <kind> game'.
+    Require the name in 'export to FORMAT' and the middle word in 'offline <kind> game'. With `names_only` (the
+    meaning ranking agrees on the page), an unknown lowercase word is a paraphrase; only names and acronyms count.
     """
     raw = WORD.findall(query)
     seq = [stem(x.lower()) for x in raw]
     focus = set(focus_words(seq))
     for i, word in enumerate(seq):
         if word not in focus or word in vocabulary or not context_forms(word).isdisjoint(vocabulary):
+            continue
+        if names_only:
+            if raw[i].isupper() or (i and raw[i][0].isupper()):
+                return True
             continue
         # Indefinite pronouns between two known words do not form a compound
         # noun. A named product or a missing destination still matters.
@@ -587,9 +635,10 @@ def cited_matches(doc, focus, query):
     return matches
 
 
-def unsupported(query, focus, hits, transfer):
+def unsupported(query, focus, hits, transfer, confirmed=False):
     """A generic follow-up or a missing qualifier cannot support a confident answer.
-    A mention in an unrelated raw source cannot qualify a compiled page.
+    A mention in an unrelated raw source cannot qualify a compiled page. `confirmed`: hybrid search's meaning ranking
+    also put the leading page first, so unknown everyday words are a paraphrase rather than a missing subject.
     """
     if PROMPT_MACHINE.match(query.lstrip()):
         return True
@@ -646,7 +695,7 @@ def unsupported(query, focus, hits, transfer):
         # The statement check already established the action, including
         # inflections. A capability question need not repeat "support".
         vocab.update(w for w in detail if w in TRANSFER or w in {"support", "allow"})
-    return missing_qualifier(query, vocab, named=bool(topic))
+    return missing_qualifier(query, vocab, named=bool(topic), names_only=confirmed)
 
 
 def intent(query):
@@ -765,31 +814,37 @@ def rank(v: Path, query: str, scope="default", corpus=None, *, focus=None):
     return terms, [(round(s, 3), d) for _, s, d in pool], not bool(full)
 
 
-RRF_K, FUSE_DEPTH, INLINE_STALE = 60, 50, 20
+# FUSE_ALPHA: meaning's share of a fused score, the value Bruch et al. (2022) found robust; not tuned on any vault.
+FUSE_ALPHA, FUSE_DEPTH, INLINE_STALE = 0.8, 50, 20
 RETIRED = ("superseded", "archived")
 HISTORY = re.compile(r"\b(?:timeline|history|historical|previously|change ?log)\b", re.I)
-INTERROGATIVE = re.compile(r"^\s*(?:how|what|when|where|who|which|why|does|did|could|should|would)\b", re.I)
+# Every English question opener: wh-words and the auxiliaries of yes/no questions ("can you…", "is there…").
+INTERROGATIVE = re.compile(r"^\s*(?:how|what|when|where|who|whom|whose|which|why|do|does|did|can|could|shall|should|"
+                           r"will|would|may|might|must|is|are|was|were|has|have|had)\b", re.I)
 
 
 def fuse(v: Path, query: str, corpus, hits, cfg, vecs=None):
-    """Reciprocal rank fusion of the keyword hits with the wiki pages nearest in meaning: each list gives a page
-    1/(RRF_K + rank), and a page in both gets both. Ties go to the keyword order. Raises vectors.Unavailable."""
+    """Convex fusion of the keyword hits with the wiki pages nearest in meaning: a page scores FUSE_ALPHA x its
+    cosine plus the rest x its keyword score, each scaled from its lowest possible value (-1, 0) to the query's best.
+    Unlike rank fusion this keeps how far ahead a page is, so framing words that reshuffle the keyword order matter
+    less. Ties go to the keyword order. Raises vectors.Unavailable."""
     import vectors
     by_path = {d["path"]: d for d in corpus}
     if vecs is None:
         vecs, _ = vectors.refresh(v, cfg, corpus, inline=INLINE_STALE)
     focus, purpose = focus_words(words(query)), intent(query)
     near = sorted(((cos * prior(by_path[p]) * prefer(by_path[p], purpose, focus), p)
-                   for cos, p in vectors.nearest(cfg, query, vecs)),
-                  key=lambda x: (-x[0], x[1]))[:FUSE_DEPTH]
-    keyword = [d["path"] for _, d in hits[:FUSE_DEPTH]]
-    score = {}
-    for ranked in (keyword, [p for _, p in near]):
-        for i, p in enumerate(ranked):
-            score[p] = score.get(p, 0.0) + 1.0 / (RRF_K + i + 1)
-    place = {p: i for i, p in enumerate(keyword)}
-    order = sorted(score, key=lambda p: (-score[p], place.get(p, FUSE_DEPTH), p))
-    return [(round(score[p], 4), by_path[p]) for p in order]
+                   for cos, p in vectors.nearest(cfg, query, vecs) if p in by_path),
+                  key=lambda x: (-x[0], x[1]))
+    best = max((s for s, _ in hits), default=0.0) or 1.0
+    top = near[0][0] + 1 if near else 1.0
+    score = {d["path"]: (1 - FUSE_ALPHA) * s / best for s, d in hits}
+    for cos, p in near:
+        score[p] = score.get(p, 0.0) + FUSE_ALPHA * (cos + 1) / top
+    place = {d["path"]: i for i, (_, d) in enumerate(hits)}
+    order = sorted(score, key=lambda p: (-score[p], place.get(p, len(place)), p))[:FUSE_DEPTH]
+    lead = near[0][1] if near else None  # `weak` trusts a paraphrase that the meaning ranking also puts first
+    return [(round(score[p], 4), dict(by_path[p], nearest=True) if p == lead else by_path[p]) for p in order]
 
 
 def cites_together(candidate, subject, missing):
@@ -799,11 +854,12 @@ def cites_together(candidate, subject, missing):
                for seq in sentences(line))
 
 
-def search(v: Path, query: str, scope="default", engine=None, *, corpus=None, vecs=None):
+def search(v: Path, query: str, scope="default", engine=None, *, corpus=None, vecs=None, question=False):
     """What `memex search` shows: (terms, hits, partial, note). The engine is `search.engine` in .memex/vault.json
     unless given. "hybrid" fuses rank() with local embeddings and falls back to rank() alone, saying why in note,
     whenever they can't be used. Superseded and archived pages go below current ones; an exact title or alias
-    still comes first. Benchmarks can pass a fixed corpus and local vectors for the whole run."""
+    still comes first. Benchmarks can pass a fixed corpus and local vectors for the whole run. `question` reads
+    the query as a question even without "?" or a question word, as briefs do."""
     cfg = ml.feature("search", v)
     corpus = list(docs(v, scope)) if corpus is None else corpus
     query = subject_query(query, corpus)
@@ -814,7 +870,7 @@ def search(v: Path, query: str, scope="default", engine=None, *, corpus=None, ve
     # Filter framing before BM25 and full-match selection for questions.
     # Preserve literal phrases like "not found" and searches of raw records.
     exact = any(qwords in doc["names"] for doc in corpus)
-    question = query.rstrip().endswith("?") or INTERROGATIVE.match(query)
+    question = question or query.rstrip().endswith("?") or INTERROGATIVE.match(query)
     focused = focus if question and not exact and "wiki" in SCOPES[scope] else None
     terms, hits, partial = rank(v, query, scope, corpus, focus=focused or None)
     hits = [(round(score * prefer(doc, purpose, focus), 3), doc) for score, doc in hits]
@@ -892,6 +948,16 @@ def term_cover(d, terms):
     return sum(1 for t in asked if any(t in d["fields"][f] for f in FIELD_WEIGHTS)), len(asked)
 
 
+def unseen_terms(terms, pages):
+    """Terms no page contains in any inflection: possibly a missing subject, not just other wording."""
+    pages = list(pages)
+
+    def seen(t):
+        forms = context_forms(t) | {t}
+        return any(not forms.isdisjoint(d["fields"][f]) for d in pages for f in FIELD_WEIGHTS)
+    return [t for t in dict.fromkeys(terms) if t not in STOP and not seen(t)]
+
+
 def coherent(doc, terms):
     """An incomplete query needs at least two terms together, not scattered across a long page."""
     wanted = set(terms)
@@ -903,10 +969,12 @@ def coherent(doc, terms):
                for line in [str(doc["fm"].get("summary", "")), *doc["body"].splitlines()])
 
 
-def weak(terms, hits, query="") -> bool:
-    """Warn about thin topical coverage even if the page matches question boilerplate."""
+def weak(terms, hits, query="", *, warning=False) -> bool:
+    """Warn about thin topical coverage even if the page matches question boilerplate. `warning`: judge the results as
+    shown, where keyword search reads words other results use as wording; choosing a leader keeps the strict test."""
     if not hits:
         return True
+    query = unaddressed(query)  # callers pass the question as typed
     doc = hits[0][1]
     focus = focus_words(terms)
     if terms in doc["names"] or (focus and focus in doc["names"]):
@@ -918,7 +986,8 @@ def weak(terms, hits, query="") -> bool:
         return True
     found, asked = term_cover(doc, focus or terms)
     transfer = requested_transfer(query, detail)
-    if query and unsupported(query, focus, hits, transfer):
+    confirmed = bool(doc.get("nearest"))
+    if query and unsupported(query, focus, hits, transfer, confirmed):
         return True
     if transfer and topic is doc and not is_source(doc):
         return False
@@ -930,8 +999,13 @@ def weak(terms, hits, query="") -> bool:
         return False
     # A partial passage can identify a page only if it singles out the
     # leader. Briefs may still show evidence from competing candidates.
-    if explicit_history or not cited_matches(doc, focus, query):
+    if explicit_history:
         return True
+    if not cited_matches(doc, focus, query):
+        if warning and not any(d.get("nearest") for _, d in hits):
+            # Keyword search alone: a word other results use is wording or framing; a word none uses may be the subject.
+            return bool(unseen_terms(focus, (d for _, d in hits)))
+        return not confirmed
     return any(cited_matches(other, focus, query) for _, other in hits[1:3])
 
 

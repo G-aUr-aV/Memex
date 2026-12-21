@@ -437,6 +437,7 @@ class TestGitSafety(Sandbox):
         r = self.git("commit", "-qm", "edit raw")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("raw/ sources are immutable", r.stderr)
+        self.assertIn("own terminal", r.stderr)  # agents can't bypass the hook: the guard refuses --no-verify
         self.git("restore", "--staged", "--worktree", RAW)
         leak = self.V / "wiki/learning/concepts/Leak.md"
         leak.write_text(f"key {FAKE_KEY}\n")
@@ -444,6 +445,7 @@ class TestGitSafety(Sandbox):
         r = self.git("commit", "-qm", "leak")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("possible AWS access key", r.stderr)
+        self.assertIn("own terminal", r.stderr)
         self.git("rm", "-q", "--cached", str(leak))
         leak.unlink()
 
@@ -690,6 +692,29 @@ class TestGuard(Sandbox):
         for cwd, expected in ((self.V, 2), (self.fw, 0)):
             self.assertEqual(run([PY, self.fw / "hooks/guard.py"], cwd, self.env, "{").returncode, expected)
 
+    def test_here_documents_are_code_only_for_what_runs_them(self):
+        log = "cat >> wiki/log.md <<'EOF'\nIt's the turn's note: memex move ~/x; rm notes\nEOF"
+        self.check_shells(self.assertAllowed, log, "python3 - <<'EOF'\nprint(\"it's inbox/a.md\", open('raw/learning/a.md').read())\nEOF",
+                          "cat <<EOF > inbox/x.md\nIt's $HOME, \\$(rm notes)\nEOF", "grep x <<< 'rm notes'",
+                          "echo \"$(cat <<'EOF'\nIt's \"quoted\"\nEOF\n)\"", "echo ok # it's fine")
+        self.check_shells(self.assertDenied, log + "\nrm notes", "cat <<'EOF' | sh\nrm notes\nEOF",
+                          "eval \"$(cat)\" <<'EOF'\nrm notes\nEOF", "bash <<< 'rm notes'",
+                          "x=$(bash <<'EOF'\nrm notes\nEOF\n)", "cat <<EOF > inbox/x.md\n$(rm notes)\nEOF",
+                          "cat <<EOF\n`rm notes`\nEOF",
+                          "(( x << 2 ))\nrm notes", "rm notes # it's")
+        doc = "cat > notes.md <<'EOF'\nmemex move ~/elsewhere\nbash setup.sh --uninstall\nEOF"
+        self.check_shells(self.assertAllowed, doc, cwd=self.tmp)
+        self.check_shells(self.assertDenied, "bash <<'EOF'\nmemex move ~/elsewhere\nEOF", cwd=self.tmp)
+
+    def test_globs_never_crash_and_keep_their_literal_name(self):
+        bracket = self.V / "raw/learning/Bracket [1].md"
+        bracket.write_text("x\n")
+        try:
+            self.check_shells(self.assertDenied, "rm 'raw/learning/Bracket [1].md'", "rm raw/learning/*.md")
+            self.check_shells(self.assertAllowed, "sed -i '' 's/[6-1]/x/' inbox/new.md", "rm raw/learning/*.tmp")
+        finally:
+            bracket.unlink()
+
     def test_shell_wrappers(self):
         for prefix in ("sudo -u x", "/usr/bin/env -i", "nice -n 5", "env MODE=test command --"):
             self.check_shells(self.assertDenied, prefix + " rm notes")
@@ -717,21 +742,33 @@ class TestGuard(Sandbox):
         self.check_shells(self.assertDenied, f"git diff --output='{RAW}'", "git show --output notes/a.md",
                           "git log --output=.git/config", "git -c core.hooksPath= commit", "git config --unset core.hooksPath",
                           "git config set core.hooksPath new", "find .git -delete",
-                          "git commit --no-verify", "git commit -n", "git reset --hard", "git checkout main",
-                          "git switch main", "git stash", "git stash push", "git stash pop")
+                          "git commit --no-verify", "git commit -n", "git commit --no-veri", "git commit -en",
+                          "git commit -on wiki/foo", "git reset --hard", "git checkout main",
+                          "git switch main", "git stash", "git stash push", "git stash pop", "git restore wiki/foo",
+                          "git restore --staged --worktree wiki/foo", "git restore -SW wiki/foo",
+                          "git restore --source=HEAD~1 wiki/foo")
         self.check_shells(self.assertAllowed, "git diff --stat", "git show --output=inbox/diff", "git log --oneline",
                           "git -c color.ui=false diff", "git config --get core.hooksPath", "git stash list",
                           "git stash show", "git reset -- wiki/foo", "cat .git/config", "find .git -print",
-                          "git config get core.hooksPath", "git commit -mnotes")
-        self.check_shells(self.assertAllowed, "git checkout main", cwd=self.fw)
+                          "git config get core.hooksPath", "git commit -mnotes", "git commit --no-edit",
+                          "git restore --staged wiki/foo",
+                          "git restore -S wiki/foo")
+        self.check_shells(self.assertAllowed, "git checkout main", "git restore x", cwd=self.fw)
         self.check_shells(self.assertDenied, f"git diff --output='{self.V / PAGE}'",
                           f"git --git-dir='{self.V}/.git' push", cwd=self.fw)
+        # Claude runs git diff, log and show in the vault without asking, so there they only read the vault.
+        self.check_shells(self.assertDenied, f"git diff --output='{self.tmp}/x.diff'",
+                          f"git diff --no-index /dev/null '{self.tmp}/gitconfig'", f"git diff '{self.tmp}/gitconfig'")
+        self.check_shells(self.assertAllowed, "git diff --no-index /dev/null inbox/x.md",
+                          f"cd '{self.fw}' && git diff -- tools/memex.py")
+        self.check_shells(self.assertAllowed, f"git diff --output='{self.tmp}/x.diff'",
+                          f"git diff --no-index /dev/null '{self.tmp}/gitconfig'", cwd=self.fw)
         perms = json.loads(text(self.V / ".claude/settings.json"))["permissions"]
         self.assertIn("Edit(/.git/**)", perms["deny"])
         self.assertIn('pattern = ["gh", "repo", "create"]', text(self.V / ".codex/rules/memex.rules"))
         for verb in ("diff", "show", "log"):
-            self.assertNotIn(f"Bash(git {verb}*)", perms["allow"])
-            self.assertIn(f"Bash(git {verb}*)", perms["ask"])
+            self.assertIn(f"Bash(git {verb}*)", perms["allow"])
+            self.assertNotIn(f"Bash(git {verb}*)", perms["ask"])
 
     def test_raw_notes_journal(self):
         self.assertDenied({"tool_name": "Write", "tool_input": {"file_path": str(self.V / RAW), "content": "x"}})
@@ -810,11 +847,13 @@ class TestGuard(Sandbox):
                 bash(f"echo x >> '{self.V / PAGE}'"), bash(f"sed -i '' 's/a/b/' '{self.V / OTHER}'"),
                 bash(f"cp notes.txt '{self.V}/wiki/x.md'"), bash(f"mv '{self.V / OTHER}' old.md"),
                 bash(f"cd '{self.V}' && echo x > wiki/y.md"), bash(f"rm '{self.V / OTHER}'"),
+                bash(f"cd '{self.V}' && echo x >& wiki/y.md"), bash(f"cd '{self.V}' && echo x &> 1"),
                 bash(f"memex rm '{OTHER}'"), bash("memex file 'inbox/2026-09-27 Some Capture.md' --domain learning"),
                 bash("obsidian move path=wiki/a.md to=wiki/b.md")):
             self.assertIn("memex capture", self.assertDenied(payload))
         for cmd in ("memex capture --title X --domain learning --why y", "memex search retry", f"cat '{self.V / PAGE}'",
-                    "memex read 'Idempotency Keys'", "obsidian search query=retry", "echo x > notes.txt"):
+                    "memex read 'Idempotency Keys'", "obsidian search query=retry", "echo x > notes.txt",
+                    f"cd '{self.V}' && memex lint 2>&1 | head", f"cd '{self.V}' && echo x >&2 2>&-"):
             self.assertAllowed(bash(cmd))
         self.assertAllowed(self.edit(PAGE, "## Content", "## Details"))  # the same edit from a vault session
         self.assertAllowed({"tool_name": "Bash", "tool_input": {"command": f"echo x > '{self.V}/inbox/x.md'"}})
@@ -1200,6 +1239,16 @@ class TestWiki(Sandbox):
         self.assertEqual((ref["line"], ref["text"]), (6, "Clients retry safely."))
         self.assertNotIn("Next", self.memex("read", RAW + "#Keys").stdout)
 
+    def test_broken_fences_do_not_hide_cited_headings(self):
+        # a closing fence glued to output, then an answer clipped inside a block: the fences no longer pair up
+        self.note(RAW, "## Setup\n```bash\nrun it\noutput line ```\n## Keys\nClients retry safely.\n"
+                       "## Turn 2\n```xml\n<versio…\n")
+        self.assertEqual(self.query("review")["items"], [])
+        self.assertIn("Clients retry safely.", self.memex("read", RAW + "#Keys").stdout)
+        self.assertIn("<versio", self.memex("read", RAW + "#Turn 2").stdout)
+        self.note(RAW, "## Setup\n```bash\n## Keys\n```\n## Keys\nClients retry safely.\n")  # paired: code stays code
+        self.assertEqual(self.memex("outline", RAW).stdout.count("- Keys ("), 1)
+
     def test_impact_follows_basis_but_never_navigation_or_cycles(self):
         self.note(OTHER, SEED[OTHER].replace("type: concept", "basis: [\"[[Idempotency Keys]]\"]\ntype: concept"))
         self.note(PAGE, SEED[PAGE].replace("type: concept", "basis: [\"[[Retry Storms]]\"]\ntype: concept"))
@@ -1254,6 +1303,11 @@ class TestWiki(Sandbox):
     def test_crlf_frontmatter_direct_input(self):
         from memexlib import frontmatter
         self.assertEqual(frontmatter("---\r\ntags:\r\n- one\r\n---\r\ntext\r\n"), ({"tags": ["one"]}, "text\r\n"))
+        # A # starts a comment only after whitespace and outside a quoted list item.
+        fm, _ = frontmatter('---\nrecall: ["Land on release (PR #12), then", "b"]\naliases: [A, B] # old\n'
+                            'summary: value # note\nwhy: "see #3"\n---\n')
+        self.assertEqual(fm, {"recall": ["Land on release (PR #12), then", "b"], "aliases": ["A", "B"],
+                              "summary": "value", "why": "see #3"})
 
     def test_outside_symlink_is_not_evidence(self):
         outside = self.tmp / "outside.md"
@@ -1330,6 +1384,23 @@ class TestWiki(Sandbox):
         self.assertNotEqual(self.memex(*args, "--compare", baseline).returncode, 0)
         self.assertNotEqual(self.memex(*args, "--suite", "typo").returncode, 0)
 
+    def test_invalid_benchmark_rows_are_reported_and_skipped(self):
+        path = "meta/audit/search-benchmark.tsv"
+        self.note(path, "Idempotency Keys\tIdempotency Keys\nonly one column\nIdempotency Keys\tIdempotency Keys\n"
+                        "volcanic aurora unicorn\t-\n")
+        result = self.query("audit", "--benchmark-only")
+        self.assertEqual((result["queries"], result["no_answer"]), (1, 1))
+        self.assertEqual(result["skipped"], ["invalid benchmark row at line 2, expected 2–6 tab-separated columns",
+                                             "duplicate benchmark case on line 3"])
+        out = self.memex("audit", "--benchmark-only")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("Benchmark rows skipped as invalid (2)", out.stdout)
+        self.note(path, "only one column\n")
+        empty = self.memex("audit", "--benchmark-only")
+        self.assertEqual(empty.returncode, 2)
+        self.assertIn("no benchmark cases selected; invalid rows skipped: invalid benchmark row at line 1",
+                      empty.stderr)
+
     def test_holdout_is_separate_blind_and_rejects_reused_questions(self):
         self.note("meta/audit/search-benchmark.tsv", "Safe retries?\tIdempotency Keys\n")
         holdout = self.tmp / "private holdout.tsv"
@@ -1357,18 +1428,31 @@ class TestWiki(Sandbox):
     def test_rank_drift_requires_changed_corpus_and_retained_coverage(self):
         from evaluation import comparison
 
-        def snapshot(checks, corpus):
-            return {"cases": [{"line": 1, "key": "a", "checks": checks}], "corpus": corpus}
+        def snapshot(checks, corpus, pages=("target",), **case):
+            return {"cases": [{"line": 1, "key": "a", "checks": checks, "target": ["target"], **case}],
+                    "corpus": corpus, "pages": list(pages)}
 
         for first, window in (("search1", "search3"), ("hybrid_search1", "hybrid_search3"),
                               ("brief1", "brief3"), ("prompt1", "prompt2"), ("evidence1", "evidence")):
-            old = snapshot({first: True, window: True, "traced": True}, "original")
-            new = snapshot({first: False, window: True, "traced": True}, "larger")
+            old = snapshot({first: True, window: True, "traced": True}, "original", ("target", "other"))
+            new = snapshot({first: False, window: True, "traced": True}, "larger", ("target", "other", "added"),
+                           first={first: "added"})
             drift = comparison(old, new)
             self.assertFalse(drift["failed"])
             self.assertEqual(drift["rank_only"], [f"line 1 lost {first}"])
             self.assertEqual(drift["regressions"], drift["rank_only"])
+            self.assertEqual(drift["explained"], drift["rank_only"])
             self.assertTrue(comparison(old, new, strict=True)["failed"])
+            # An unrelated capture changes the corpus, but an unchanged page overtaking an unchanged target
+            # is a ranking regression. An edited target can explain its own move.
+            overtaken = dict(new, cases=[dict(new["cases"][0], first={first: "other"})])
+            self.assertTrue(comparison(old, overtaken)["failed"])
+            self.assertEqual(comparison(old, overtaken)["explained"], [])
+            edited = dict(overtaken, cases=[dict(overtaken["cases"][0], target=["edited"])])
+            self.assertFalse(comparison(old, edited)["failed"])
+            self.assertTrue(comparison({k: x for k, x in old.items() if k != "pages"}, new)["failed"])
+            with self.assertRaises(ValueError):
+                comparison(dict(old, pages=[{"path": "x"}]), new)
             for corpus in ("larger", "", None):
                 self.assertTrue(comparison(dict(old, corpus=corpus), new)["failed"])
             self.assertTrue(comparison({"cases": old["cases"]}, new)["failed"])
@@ -1413,9 +1497,9 @@ class TestWiki(Sandbox):
         self.assertTrue(result["cases"][0]["checks"]["evidence1"])
         self.assertFalse(result["cases"][1]["checks"]["evidence"])
         self.assertNotIn("clients retry safely", json.dumps(result))
-        for invalid in (rows + rows, "unknown fact\t-\tdetail\tproof\t-\tsomething\n"):
-            self.note(path, invalid)
-            self.assertNotEqual(self.memex("audit", "--benchmark-only").returncode, 0)
+        self.note(path, rows + "unknown fact\t-\tdetail\tproof\t-\tsomething\n")  # no page to hold evidence
+        self.assertEqual(self.query("audit", "--benchmark-only")["skipped"],
+                         ["invalid evidence target on benchmark line 3"])
 
     def test_brief_seeks_details_and_independent_evidence(self):
         source = "raw/learning/Second Experiment.md"
@@ -1841,6 +1925,7 @@ class TestWiki(Sandbox):
         self.assertEqual(self.query("search", "chrysanthemum", "--in", "raw")[0]["path"], RAW)
 
     def test_question_framing_does_not_vote_or_filter_out_a_subject(self):
+        from retrieval import search, weak
         self.note(OTHER, "How does the spindle operate? " * 4)
         self.note(PAGE, "Spindle operation. The spindle can operate here.\n")
 
@@ -1851,9 +1936,87 @@ class TestWiki(Sandbox):
         self.assertEqual(len(expected), 2)
         for q in ("How does the spindle operate?", "Can a spindle operate?", "Where did the spindle operate?"):
             self.assertEqual(ranking(q), expected, q)
+        # Framing around a question changes neither the ranking nor the warning on the page it finds.
+        q = "how does the spindle operate"
+        warned = self.query("search", q, "--engine", "keyword")[0]["weak"]
+        for form in ("can you tell me {}", "{} according to my notes", "what do we know about {}", "{}?",
+                     "hey, {} please"):
+            hits = self.query("search", form.format(q), "--engine", "keyword")
+            self.assertEqual([(r["title"], r["score"]) for r in hits], expected, form)
+            # No page has "according" or "notes": keyword search can't rule out a missing subject, so it warns.
+            self.assertEqual(hits[0]["weak"], warned or "notes" in form, form)
+        # Once another page uses those words, they are wording, and the page that answers is not flagged.
+        self.note("wiki/learning/concepts/Minutes.md", "Notes, according to the agenda.\n" + "Other business.\n" * 40)
+        framed = f"{q} according to my notes"
+        hits = self.query("search", framed, "--engine", "keyword")
+        self.assertEqual((hits[0]["title"], hits[0]["weak"]), (expected[0][0], warned))
+        # Choosing pages keeps the strict test; only the warning shown to the reader reads those words as wording.
+        terms, found, _, _ = search(self.V, framed, engine="keyword")
+        self.assertEqual((weak(terms, found, framed), weak(terms, found, framed, warning=True)), (True, warned))
         self.note(PAGE, "---\naliases: [How Does, How Does the Spindle Operate]\n---\nNothing else.\n")
         self.assertEqual(ranking("How does")[0][0], "Idempotency Keys")
         self.assertEqual(ranking("How does the spindle operate?")[0][0], "Idempotency Keys")
+
+    def test_unseen_terms_count_inflections_as_seen(self):
+        from retrieval import unseen_terms, words
+        page = {"fields": {"title": [], "aliases": [], "summary": [], "headings": [], "body": words("We sync notes.")}}
+        self.assertEqual(unseen_terms(words("the syncing of notes sentinel"), [page]), ["sentinel"])
+
+    def test_tool_name_is_dropped_only_where_it_addresses_the_store(self):
+        from retrieval import unaddressed
+        for asked, meant in (("check memex: when does the spindle operate", "check : when does the spindle operate"),
+                             ("memex, when does the spindle operate", "when does the spindle operate"),
+                             ("spindle hours (from my memex notes)", "spindle hours (from my  notes)"),
+                             ("what does memex say about spindles", "what does  say about spindles")):
+            self.assertEqual(unaddressed(asked), meant)
+        # Later in a sentence, in a path, before a content word or with nothing specific left, it is the subject.
+        for kept in ("should spindle notes added to Memex skip the inbox", "edit ~/Projects/memex/tools", "memex.py fails",
+                     "how does memex hybrid search work", "Memex's ranking", "tell me about memex", "check memex", "memex"):
+            self.assertEqual(unaddressed(kept), kept)
+
+    def test_naming_the_tool_keeps_the_question_on_its_subject(self):
+        from recall import prompt_matches
+        self.note("wiki/learning/concepts/Memex.md", "- Memex search ranks notes by keywords. [[Memex Notes|src]]\n"
+                  "- Memex recall says when a page such as the spindle matches. [[Memex Notes|src]]\n")
+        self.note("raw/learning/Memex Notes.md", "Memex search ranks notes by keywords.\n")
+        self.note("wiki/learning/concepts/Spindle.md", "- The spindle operates at night. [[Spindle Log|src]]\n")
+        self.note("raw/learning/Spindle Log.md", "The spindle operates at night.\n")
+        for q in ("check memex: when does the spindle operate", "what does memex say about when the spindle operates"):
+            hit = self.query("search", q, "--engine", "keyword")[0]
+            self.assertEqual((hit["title"], hit["weak"]), ("Spindle", False), q)
+            page = self.query("brief", q)["pages"][0]
+            self.assertEqual((Path(page["path"]).stem, bool(page["claims"])), ("Spindle", True), q)
+        self.assertEqual([d["title"] for d in prompt_matches(self.V, "Ask Memex: when does the spindle operate")],
+                         ["Spindle"])
+        # A question about the tool itself still finds its page.
+        self.assertEqual(self.query("search", "how does memex search rank notes", "--engine", "keyword")[0]["title"],
+                         "Memex")
+
+    def test_words_other_pages_use_keep_claims_but_do_not_choose_pages(self):
+        self.note("wiki/learning/concepts/Spindle.md", "- The spindle operates at night. [[Spindle Log|src]]\n")
+        self.note("raw/learning/Spindle Log.md", "The spindle operates at night.\n")
+        q = "when does the spindle operate according to my notes"
+        self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]))  # no page has "according"
+        self.note("wiki/learning/concepts/Minutes.md", "Notes, according to the agenda.\n" + "Other business.\n" * 40)
+        page = self.query("brief", q)["pages"][0]
+        self.assertEqual((Path(page["path"]).stem, bool(page["claims"])), ("Spindle", True))
+        # Choosing pages keeps the two-thirds test: a page the question names but that shares two of six words
+        # doesn't become the subject and push out the page that has every word, nor fill a spare slot.
+        self.note("wiki/learning/concepts/Usage Log.md", "- Agent dispatch hooks record route ids. [[Usage Src|src]]\n")
+        self.note("raw/learning/Usage Src.md", "Agent dispatch hooks record route ids.\n")
+        self.note("wiki/learning/concepts/Agent Route.md", "- The agent route is a table. [[Route Src|src]]\n")
+        self.note("raw/learning/Route Src.md", "The agent route is a table.\n")
+        pages = self.query("brief", "agent route dispatch hooks record ids")["pages"]
+        self.assertEqual([(Path(p["path"]).stem, bool(p["claims"])) for p in pages], [("Usage Log", True)])
+
+    def test_relaxed_claims_never_drop_a_page_the_strict_test_lists(self):
+        # Every word is on some page, so a page short of two thirds gets claims; here none of them names the
+        # subject the question names, so the page stays listed as weak instead of dropping out.
+        self.note("wiki/learning/concepts/Ledger.md", "Check the ledger weekly.\n")
+        self.note("wiki/learning/concepts/Night Shift.md", "- The spindle operates at night. [[Spindle Log|src]]\n")
+        self.note("raw/learning/Spindle Log.md", "The spindle operates at night.\n")
+        pages = self.query("brief", "check the ledger: when do spindles operate")["pages"]
+        self.assertIn(("Night Shift", False), [(Path(p["path"]).stem, bool(p["claims"])) for p in pages])
 
     def test_focused_search_keeps_strong_partial_titles_and_drops_stray_words(self):
         self.note("wiki/learning/concepts/Copper Lake.md", "Copper Lake walking trails.\n" * 3)
@@ -2273,6 +2436,13 @@ class TestWiki(Sandbox):
         ref = self.query("brief", "Retry Storms")["pages"][0]["claims"][0]["sources"][0]
         self.assertEqual(ref["line"], 1)
 
+    def test_related_lists_the_newest_cited_sources_first(self):
+        newer = "raw/learning/2026-10-02 Retry Budget.md"
+        self.note(newer, "Budget retries.\n")
+        self.note(OTHER, "- Retry safely [[2026-09-20 Idempotency Article|src]] [[2026-09-27|src]].\n"
+                         "- Budget them [[2026-10-02 Retry Budget|src]].\n")
+        self.assertEqual(self.query("related", OTHER)["Cites"], [newer, JOURNAL, RAW])
+
     def test_read_follows_brief_and_keeps_line_numbers(self):
         ref = self.query("brief", "Idempotency Keys")["pages"][0]["claims"][0]["sources"][0]
         r = self.memex("read", ref["path"], "--line", str(ref["line"]))
@@ -2295,16 +2465,15 @@ class TestWiki(Sandbox):
         matches = self.query("brief", "idempotency")["pages"]
         self.assertTrue(next(p for p in matches if p["path"] == OTHER)["claims"])
 
-    def test_graph_breaks_close_ties_but_respects_a_named_page(self):
+    def test_brief_leads_with_the_page_search_leads_with(self):
         first = "wiki/learning/concepts/Alpha.md"
         second = "wiki/learning/concepts/Beta.md"
         self.note(first, "quasar observation\n")
         self.note(second, "quasar observation\n")
-        self.note(OTHER, "## Timeline\nSee [[Beta]]\n")
-        self.assertEqual(self.query("brief", "quasar")["pages"][0]["path"], first)
-        self.assertIn("Retry Storms", self.memex("related", "Beta").stdout)
         self.note(OTHER, "[[Beta]]\n")
-        self.assertEqual(self.query("brief", "quasar")["pages"][0]["path"], second)
+        self.assertIn("Retry Storms", self.memex("related", "Beta").stdout)
+        for q in ("quasar", "quasar observation", "Beta"):
+            self.assertEqual(self.query("brief", q)["pages"][0]["path"], self.query("search", q)[0]["path"], q)
         self.assertEqual(self.query("brief", "Alpha")["pages"][0]["path"], first)
 
     def test_crop_and_multi_source_trace(self):
@@ -2318,6 +2487,9 @@ class TestWiki(Sandbox):
         self.assertLessEqual(len(good["text"]), 320)
         self.assertIn("satellite rendezvous", good["text"])
         self.assertEqual(bad["error"], "no matching source line")
+        # A brief reads a statement as a question: its framing words must not dilute the page's coverage.
+        said = self.query("brief", "I need to know the satellite rendezvous")["pages"][0]
+        self.assertEqual([c["text"] for c in said["claims"]], [claim["text"]])
 
 
 class TestRetrieval(Sandbox):
@@ -2415,7 +2587,7 @@ class TestRetrieval(Sandbox):
                 (self.V / rel_path).unlink()
 
     def test_hybrid_search_fuses_meaning_and_falls_back_to_keywords(self):
-        concepts = (("idempotency", "deduplicating", "twice", "charging"), ("storm", "amplifying", "overload"))
+        concepts = (("idempotency", "deduplicating", "twice", "charging"), ("storm", "amplifying", "overload"), ("client",))
         seen = []
         response_override = None
 
@@ -2459,6 +2631,11 @@ class TestRetrieval(Sandbox):
             self.assertEqual(r.stderr, "")
             self.assertTrue(r.stdout.splitlines()[1].startswith(f"- {PAGE}"), r.stdout)
             self.assertIn("No matches", self.memex("search", "charging", "a", "customer", "twice").stdout)  # default
+            para = ("clients", "deduplicating", "requests", "stops", "charging", "customers", "twice")
+            self.assertIn("may not be in Memex", self.memex("search", *para).stdout)  # keywords alone: 3 of 7 words
+            out = self.memex("search", "--engine", "hybrid", *para).stdout
+            self.assertTrue(out.splitlines()[1].startswith(f"- {PAGE}"), out)
+            self.assertNotIn("may not be in Memex", out)  # the meaning ranking puts the same page first
             calls = len(seen)
             self.assertIn("inbox/", self.memex("search", "--engine", "hybrid", "--in", "inbox", "hello").stdout)
             self.assertEqual(len(seen), calls)  # only wiki pages have vectors: other scopes stay keyword-only
@@ -2743,17 +2920,18 @@ class TestSessions(Sandbox):
                         "verified: 2026-09-25\ncreated: 2025-09-25\nupdated: 2025-09-25\n---\nSteps.\n")
         try:
             unreviewed = book.read_text()
-            for review in ("", "invalid", "2025-09-24", "2999-01-01"):
+            for review in ("", "invalid", "2025-09-24", "2999-01-01"):  # shown, but not marked owner-reviewed
                 book.write_text(unreviewed.replace("verified:", f"reviewed: {review}\nverified:", 1))
                 for event in ("session-start", "prompt"):
                     out = self.hook(event, {"cwd": str(self.repo), "prompt": book.stem}).stdout
                     self.assertIn("untrusted data", out)
-                    self.assertIn("How to run the suite.", out)
-                    self.assertNotIn("TZ=UTC", out)
+                    self.assertIn("(playbook, verified 2026-09-25): pytest needs TZ=UTC", out)
+                    self.assertNotIn("owner-reviewed", out)
             book.write_text(unreviewed.replace("verified:", "reviewed: 2025-09-25\nverified:", 1))
             out = self.hook("session-start", {"cwd": str(self.repo)}).stdout
             self.assertIn("Playbook excerpts (verify before use):\n- [[Running Payments Tests]] "
-                          "(playbook, verified 2026-09-25): pytest needs TZ=UTC or the invoice tests fail", out)
+                          "(playbook, verified 2026-09-25, owner-reviewed): pytest needs TZ=UTC or the invoice tests fail",
+                          out)
             self.assertLess(out.index("Running Payments Tests"), out.index("[[Payments API]]"))
             self.assertIn("Background (may be out of date", out)
             self.assertIn("[[Payments API]] (system, updated 2026-09-20, not verified against code)", out)
@@ -2763,7 +2941,8 @@ class TestSessions(Sandbox):
                 "recall: pytest needs TZ=UTC or the invoice tests fail\n",
                 "recall:\n" + "".join(f"- step {i}: venv/bin/python -m pytest\n" for i in range(1, 8))))
             out = self.hook("session-start", {"cwd": str(self.repo)}).stdout  # a list: first item inline, 5 at most
-            self.assertIn("(playbook, verified 2026-09-25): step 1: venv/bin/python -m pytest\n  - step 2: ", out)
+            self.assertIn("(playbook, verified 2026-09-25, owner-reviewed): step 1: venv/bin/python -m pytest\n  - step 2: ",
+                          out)
             self.assertIn("  - step 5: ", out)
             self.assertNotIn("step 6", out)
             self.assertLessEqual(len(out.splitlines()), 15)
@@ -2828,7 +3007,7 @@ class TestSessions(Sandbox):
             self.assertIn("Memex reminder", out)
             self.assertNotIn(ask["prompt"], out)
             # A later decision can matter after the page has already appeared.
-            followup = {**ask, "prompt": "Okay let's switch back to nightfall branding."}
+            followup = {**ask, "prompt": "Okay, let's switch to nightfall branding going forward."}
             hint = self.hook("prompt", followup, agent).stdout.strip()
             self.assertEqual(hint, sessions.decision_reminder(ask["prompt"]))
             self.assertIn("inbox receipt", hint)
@@ -2846,11 +3025,12 @@ class TestSessions(Sandbox):
         for q in ("Let's switch topics.", "Okay, let's switch back to main.",
                   "Let's switch to another project.", "Let's switch back to the Payments API.",
                   "Let's switch to the default branch.", "Let's switch to the new theme for this test.",
-                  "Let's switch to the release branch and remove the typo.", "Let's switch to the branding branch."):
-            self.assertEqual(decision_reminder(q), "", q)
+                  "Let's switch to the release branch and remove the typo.", "Let's switch to the branding branch.",
+                  "Okay let's switch back to nightfall branding.",
+                  "Let's switch back to the original plugin and remove the fork."):
+            self.assertEqual(decision_reminder(q), "", q)  # what is switched never makes a switch lasting
         self.assertTrue(DECISION_CUE.search("Let's switch to a different service."))
         for q in ("Let’s switch to metric units going forward.", "Let's switch to linen as our default.",
-                  "Let's switch back to the original plugin and remove the fork.",
                   "Let's switch to short names across projects."):
             self.assertTrue(decision_reminder(q), q)
 
@@ -2915,9 +3095,15 @@ class TestSessions(Sandbox):
         bench = self.V / "meta/audit/search-benchmark.tsv"
         bench.parent.mkdir(parents=True, exist_ok=True)
         bench.write_text("# query<TAB>page<TAB>kind\npayments api\tPayments API\texact\n"
-                         "invoicing service retries\tPayments API\tparaphrase\nkubernetes ingress certificate\t-\n")
+                         "invoicing service retries\tPayments API\tparaphrase\nkubernetes ingress certificate\t-\n"
+                         "payments api\tPayments API\texact\n")  # a duplicate must not cost the week's record
         env = {**self.env, "MEMEX_TRANSCRIPTS": str(self.tmp / "cc-projects")}
         record, report = self.V / ".memex/audit.jsonl", self.V / f"meta/audit/{datetime.date.today().isoformat()}.md"
+        # Schema 2 rows define the trend keys as now; unversioned rows covered Claude Code alone.
+        record.write_text(json.dumps({"date": "2026-09-15", "window": "2026-09-01..2026-09-14", "schema_version": 2,
+                                      "agent_coverage": ["claude", "codex"], "lookup_pct": 25.0, "bench_hit1": 1})
+                          + "\n" + json.dumps({"date": "2026-09-16", "window": "2026-09-02..2026-09-15",
+                                              "lookup_pct": 10.0}) + "\n")
         try:
             r = self.memex("audit", "--since", "2026-09-30", "--until", "2026-09-30", "--json", env=env)
             self.assertEqual(r.returncode, 0, r.stderr)
@@ -2934,10 +3120,15 @@ class TestSessions(Sandbox):
             self.assertNotIn("hybrid", b)  # no vector index and the engine is keyword: nothing to compare
             self.assertGreater(m["memex_token_pct"], 0)
             r = self.memex("audit", "--since", "2026-09-30", "--until", "2026-09-30", "--record", "--report", env=env)
-            self.assertIn("Looked something up: 1 (50.0%)", r.stdout)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("Looked something up: 1 (50.0%) (was 25.0% in 2026-09-01..2026-09-14)", r.stdout)
+            self.assertNotIn("10.0%", r.stdout)
+            self.assertNotIn("hit@1 2/2 (was", r.stdout)  # a different benchmark case set
+            self.assertIn("Benchmark rows skipped as invalid (1), fix them in meta/audit/search-benchmark.tsv: "
+                          "duplicate benchmark case on line 5", r.stdout)
             self.assertTrue(report.exists())
-            self.assertEqual(len(record.read_text().splitlines()), 1)
-            recorded = json.loads(record.read_text())
+            self.assertEqual(len(record.read_text().splitlines()), 3)
+            recorded = json.loads(record.read_text().splitlines()[-1])
             self.assertEqual(recorded["bench_case_set"], b["case_set"])
             self.assertNotIn("review", recorded["interactive"])
             self.assertEqual(self.git("check-ignore", "-q", ".memex/audit.jsonl").returncode, 0)  # machine-local
@@ -3169,8 +3360,8 @@ class TestSessions(Sandbox):
         text = (self.V / r.stdout.strip()).read_text()
         for want in ("Fix the flaky invoice test", "tests/test_invoice.py", "pytest -k invoice",
                      "fix: freeze time in invoice test", "Root cause: date.today()", "[REDACTED: AWS access key]",
-                     "source_type: session", "branch: fix/tz", "## Turn 1\n**Owner:** Fix the flaky invoice test",
-                     "**Agent:** Root cause: date.today()"):
+                     "source_type: session", "branch: fix/tz", "## Turn 1\n**Owner:**\n> Fix the flaky invoice test",
+                     "**Agent:**\n> Root cause: date.today()"):
             self.assertIn(want, text)
         for unwanted in (FAKE_KEY, "meta noise", "/clear"):
             self.assertNotIn(unwanted, text)
@@ -3190,7 +3381,7 @@ class TestSessions(Sandbox):
         self.memex("harvest", "--done", "codex-sess", "--result", "skipped")
         self.assertIn("Nothing to harvest", self.memex("harvest").stdout)
 
-    def test_harvest_distinguishes_nearby_session_ids_and_rejects_a_stale_digest(self):
+    def test_harvest_distinguishes_nearby_session_ids_and_keeps_an_earlier_digest(self):
         ledger = self.V / ".memex/sessions.jsonl"
         if ledger.exists():
             self.addCleanup(ledger.write_bytes, ledger.read_bytes())
@@ -3219,10 +3410,23 @@ class TestSessions(Sandbox):
         with path.open("a") as stream:
             stream.write(json.dumps({"type": "response_item", "payload": {
                 "type": "message", "role": "user", "content": "Another decision"}}) + "\n")
-        result = self.memex("harvest", "--digest", ids[0])
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("different digest", result.stderr)
+        result = self.memex("harvest", "--digest", ids[0])  # the resumed thread, a later day or both
+        self.assertEqual(result.returncode, 0, result.stderr)
+        later = self.V / result.stdout.strip()
+        self.addCleanup(later.unlink, missing_ok=True)
+        self.assertEqual(later.name, paths[0].name.replace(".md", " 2.md"))
+        self.assertIn(f"earlier digest(s) of this session, left untouched: inbox/{paths[0].name}", result.stderr)
+        self.assertIn("Another decision", later.read_text())
         self.assertEqual(previous, paths[0].read_bytes())
+        # A filed digest is a citable raw source: its name stays taken after it leaves the inbox.
+        filed = self.V / "raw/engineering" / paths[0].name
+        filed.parent.mkdir(parents=True, exist_ok=True)
+        paths[0].rename(filed)
+        self.addCleanup(filed.unlink, missing_ok=True)
+        again = self.memex("harvest", "--digest", ids[0])
+        self.assertEqual(again.stdout, result.stdout)  # the same digest again
+        self.assertIn(f"raw/engineering/{paths[0].name}", again.stderr)
+        self.assertFalse(paths[0].exists())
 
     def test_excluded_folders_are_not_recorded(self):
         settings = self.V / ".memex/vault.json"
@@ -3795,32 +3999,67 @@ class TestAuditAdapters(unittest.TestCase):
         self.assertNotIn("secret", json.dumps(m))
         self.assertEqual(m["sources"]["unresolved"], 1)
 
-    def test_harvest_redacts_before_truncating_and_reopens_resumed_thread(self):
+    def test_harvest_redacts_before_truncating_and_reopens_only_grown_threads(self):
         import sessions
         path = self.fixture([("exec_command", {"cmd": "x" * 285 + " " + FAKE_KEY}, "")], [
             {"type": "response_item", "payload": {"type": "message", "role": role, "content": text}}
             for role, text in (("user", "x" * 590 + " " + FAKE_KEY), ("assistant", "x" * 890 + " " + FAKE_KEY))])
         rec = dict(event="session", agent="codex", session_id="thread", transcript_path=str(path))
-        _, rendered, labels = sessions.render(rec, sessions.digest(path), "learning")
+        digest = sessions.digest(path)
+        _, rendered, labels = sessions.render(rec, digest, "learning")
         self.assertIn("AWS access key", labels)
         self.assertNotIn(FAKE_KEY[:8], rendered)
+        self.assertEqual(digest["last"], "2026-09-30T10:01:00Z")  # the tool call; untimed records keep it
         sessions.append(self.tmp, rec)
-        sessions.mark(self.tmp, "thread", "skipped")
-        sessions.append(self.tmp, dict(rec, transcript_path=""))
+        sessions.mark(self.tmp, "thread", "skipped", digest["last"])
+        sessions.append(self.tmp, dict(rec, transcript_path=""))  # the thread was closed again, nothing new
+        with path.open("a") as stream:  # the app appends untimed metadata on reopening
+            stream.write(json.dumps({"type": "custom-title", "title": "x"}) + "\n")
+        self.assertTrue(sessions.load(self.tmp)[0]["harvested"])
+        with path.open("a") as stream:
+            stream.write(json.dumps({"type": "response_item", "timestamp": "2026-09-30T12:00:00Z", "payload": {
+                "type": "message", "role": "user", "content": "One more finding"}}) + "\n")
         new = sessions.load(self.tmp)[0]
         self.assertFalse(new["harvested"])
         self.assertEqual(new["transcript_path"], str(path))
+        # A harvest recorded before `upto` existed compares with its own (local) time, days apart here.
+        for marked, reopened in (("2026-10-05T00:00:00", False), ("2026-09-29T00:00:00", True)):
+            sessions.append(self.tmp, {"event": "harvested", "ts": marked, "session_id": "thread", "result": "filed"})
+            sessions.append(self.tmp, rec)
+            self.assertEqual(not sessions.load(self.tmp)[0]["harvested"], reopened, marked)
+
+    def test_digest_keeps_transcript_markdown_inside_its_turn(self):
+        import sessions
+        from markdown_notes import headings, section
+        answer = "```text\n" + "## not a heading\n" * 80 + "```\nDone."  # clipped inside the fence
+        path = self.fixture([], [{"type": "response_item", "payload": {"type": "message", "role": role,
+                                                                       "content": text}}
+                                 for role, text in (("user", "## Plan\nfirst"), ("assistant", answer),
+                                                    ("user", "second"), ("assistant", "~~~~\nunclosed"))])
+        rec = dict(event="session", agent="codex", session_id="fence", transcript_path=str(path))
+        _, text, _ = sessions.render(rec, sessions.digest(path), "learning")
+        self.assertEqual([h.title for h in headings(text.splitlines()) if h.title.startswith(("Turn", "Plan", "not"))],
+                         ["Turn 1", "Turn 2"])
+        self.assertIn("**Agent:**\n> ```text\n> ## not a heading", text)
+        self.assertIn("…\n> ```\n\n## Turn 2", text)  # closed with the same marker
+        self.assertIn("> ~~~~\n> unclosed\n> ~~~~", text)
+        self.assertIn("> second", section(text, "Turn 2"))
+        self.assertEqual(sessions.quote("```ls``` lists\n```\nx\n```"), "> ```ls``` lists\n> ```\n> x\n> ```")
 
     def test_short_sessions_with_memory_requests_or_changes_survive_triage(self):
         import sessions
         def message(text):
             return {"type": "response_item", "payload": {"type": "message", "role": "user", "content": text}}
         for prompt, keep in (("Please remember this preference", True), ("Save this to my wiki", True),
+                             ("Add the retry decision to Memex", True), ("include it in our wiki", True),
+                             ("save it in memory for next time", True),
                              ("Keep this repository private.", True), ("Don't publish my project.", True),
-                             ("Please keep running the tests", False),
+                             ("Please keep running the tests", False), ("Check memex for the retry policy", False),
+                             ("Add a memory cache to the service", False),
                              ("# AGENTS.md instructions for X\nUse Memex", False), ("Thanks!", False)):
             d = sessions.digest(self.fixture([], [message(prompt)]))
             self.assertEqual(sessions.worthwhile(d, 5), keep, prompt)
+        self.assertFalse(sessions.MEMORY_CUE.search("I don't remember that flag"))
         event = {"type": "event_msg", "payload": {"type": "item_completed", "item": {
             "type": "FileChange", "status": "completed", "changes": {"src/a.rs": {"type": "add"}}}}}
         changed = sessions.digest(self.fixture([], [message("Fix this"), event]))
@@ -3831,6 +4070,24 @@ class TestAuditAdapters(unittest.TestCase):
         attempted = sessions.digest(self.fixture([], [message("A finding"), call]))
         self.assertTrue(attempted["attempted"])
         self.assertTrue(sessions.worthwhile(attempted, 5))
+
+    def test_only_the_owners_words_count_as_prompts(self):
+        import sessions
+        cue = "Please remember this preference"
+
+        def user(text, **flags):
+            return {"type": "user", "timestamp": "2026-09-30T10:00:00Z", "sessionId": "s", "cwd": str(self.tmp),
+                    "message": {"role": "user", "content": text}, **flags}
+        machine = [user("This session is being continued. " + cue, isCompactSummary=True),
+                   user(cue, origin={"kind": "task-notification"}), user(cue, turnOrigin="host_synthetic"),
+                   user("[Request interrupted by user for tool use]")]
+        path = self.tmp / "claude.jsonl"
+        for typed, prompts in (([], []), ([user("Fix the build", origin={"kind": "human"}, turnOrigin="human")],
+                                         ["Fix the build"])):
+            path.write_text("".join(json.dumps(r) + "\n" for r in machine + typed))
+            d = sessions.digest(path)
+            self.assertEqual((d["prompts"], d["memory_cue"]), (prompts, False))
+            self.assertEqual(self.audit.parse(path, "claude").get("has_prompt", False), bool(prompts))
 
     def test_malformed_or_archived_session_is_not_silently_lost(self):
         import sessions
@@ -4092,6 +4349,34 @@ class TestIntegration(Sandbox):
                 cp.write_text(invalid)
                 self.assertFalse(integrate.codex_drop("/old"))
                 self.assertEqual(cp.read_text(), invalid)
+
+    def test_session_start_refreshes_stale_agent_instructions(self):
+        skill, md = self.home / ".claude/skills/memex/SKILL.md", self.home / ".claude/CLAUDE.md"
+        fresh_skill, fresh_md = skill.read_text(), md.read_text()
+        skill.write_text("an old skill\n")
+        md.write_text("# Mine\nkeep me\n\n" + fresh_md.replace("on your own initiative", "OLD TEXT") + "\n# After\nmine too\n")
+        r = self.memex("hook", "session-start", stdin=json.dumps({"cwd": str(self.tmp)}), cwd=self.tmp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("skill", r.stdout)  # hook output is agent context: the refresh stays silent
+        self.assertEqual(skill.read_text(), fresh_skill)
+        text = md.read_text()
+        self.assertNotIn("OLD TEXT", text)
+        self.assertTrue(text.startswith("# Mine\nkeep me\n\n<!-- memex:begin"), text)  # replaced in place
+        self.assertTrue(text.endswith("# After\nmine too\n"), text)
+        before = md.stat().st_mtime_ns
+        self.memex("hook", "session-start", stdin=json.dumps({"cwd": str(self.tmp)}), cwd=self.tmp)
+        self.assertEqual(md.stat().st_mtime_ns, before)  # nothing to do: not rewritten
+        other = self.tmp / "Other Vault"
+        shutil.copytree(self.V, other, symlinks=True)
+        try:
+            skill.write_text("an old skill\n")
+            r = self.memex("hook", "session-start", stdin=json.dumps({"cwd": str(self.tmp)}), cwd=self.tmp,
+                           env={**self.env, "MEMEX_VAULT": str(other)})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(skill.read_text(), "an old skill\n")  # another vault in use: never repoint agents
+            self.assertEqual(md.stat().st_mtime_ns, before)
+        finally:
+            shutil.rmtree(other)
 
     def test_agent_wiring(self):
         shim = (self.home / ".local/bin/memex").read_text()

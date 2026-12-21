@@ -45,6 +45,10 @@ Y_BEGIN, Y_END = "# memex:begin (managed by Memex setup; re-run the framework's 
 GUARD = ml.guard_command()
 HERMES_CONTEXT = ml.memex_command() + " hook hermes"
 CLAUDE_MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash"
+SKILL_DIRS = {"claude": HOME / ".claude" / "skills" / "memex", "codex": HOME / ".agents" / "skills" / "memex",
+              "hermes": HOME / ".hermes" / "skills" / "memex"}
+POINTERS = {"claude": HOME / ".claude" / "CLAUDE.md", "codex": HOME / ".codex" / "AGENTS.md"}
+MD_BLOCK = re.compile(re.escape(MD_BEGIN.split(" (")[0]) + r".*?" + re.escape(MD_END), re.S)
 CODEX_MATCHER = "apply_patch|Edit|Write|Bash"
 notes = []
 
@@ -98,6 +102,32 @@ def skill_text():
     t = (ml.FRAMEWORK / "tools" / "memex.SKILL.md").read_text()
     return (t.replace("{{VAULT}}", V).replace("{{VAULT_NAME}}", NAME).replace("{{FRAMEWORK}}", FW)
             .replace("{{DOMAINS}}", ", ".join(DOMAINS)).replace("{{FIRST_DOMAIN}}", DOMAINS[0]))
+
+
+def refresh():
+    """Bring the skills and instruction blocks earlier runs installed up to the framework's current text, in place.
+    Hooks run the framework live, so stale copies left agents following old instructions. Only agents recorded in
+    the state file; returns the files rewritten."""
+    state = load_state()
+    agents = [a for a in SKILL_DIRS if a in state]
+    if not agents or not state.get("vault"):
+        return []
+    use_vault()
+    if state["vault"] != V:
+        return []  # a hook run against another vault (MEMEX_VAULT in tests or benchmarks) must not repoint agents
+    changed = []
+    for agent in agents:
+        skill = SKILL_DIRS[agent] / "SKILL.md"
+        if skill.is_file() and skill.read_text() != skill_text():
+            write(skill, skill_text())
+            changed.append(skill)
+        doc = POINTERS.get(agent)
+        text = doc.read_text() if doc and doc.is_file() else ""
+        new = MD_BLOCK.sub(lambda m: f"{MD_BEGIN}\n{memex.pointer().strip()}\n{MD_END}", text, count=1)
+        if new != text:
+            write(doc, new)
+            changed.append(doc)
+    return changed
 
 
 def prune(d: Path, stop=HOME):
@@ -191,8 +221,8 @@ def shim(remove=False):
 
 def claude(state, remove=False):
     prev = state.get("claude", {})
-    install_skill(HOME / ".claude" / "skills" / "memex", remove)
-    set_block(HOME / ".claude" / "CLAUDE.md", MD_BEGIN, MD_END, None if remove else memex.pointer())
+    install_skill(SKILL_DIRS["claude"], remove)
+    set_block(POINTERS["claude"], MD_BEGIN, MD_END, None if remove else memex.pointer())
     sp = HOME / ".claude" / "settings.json"
     s = load_json(sp)
     if s is None:
@@ -328,8 +358,8 @@ def codex_config(remove=False, old=None):
 def codex(state, remove=False):
     prev = state.get("codex", {})
     old_vault = state.get("vault")
-    install_skill(HOME / ".agents" / "skills" / "memex", remove)
-    set_block(HOME / ".codex" / "AGENTS.md", MD_BEGIN, MD_END, None if remove else memex.pointer())
+    install_skill(SKILL_DIRS["codex"], remove)
+    set_block(POINTERS["codex"], MD_BEGIN, MD_END, None if remove else memex.pointer())
     rules = HOME / ".codex" / "rules" / "memex.rules"
     if remove:
         if rules.exists() and MARK in rules.read_text():
@@ -362,7 +392,7 @@ def codex(state, remove=False):
 # ---------- Hermes ----------
 
 def hermes(state, remove=False):
-    install_skill(HOME / ".hermes" / "skills" / "memex", remove)
+    install_skill(SKILL_DIRS["hermes"], remove)
     cfg = HOME / ".hermes" / "config.yaml"
     text = cfg.read_text() if cfg.exists() else ""
     outside = re.sub(re.escape(Y_BEGIN.split(" (")[0]) + r".*?" + re.escape(Y_END), "", text, flags=re.S)

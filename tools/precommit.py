@@ -7,7 +7,8 @@
 With --pre-push (the vault's pre-push hook): refuse every push unless the owner attached a private remote
 (.memex/remote.json), and then allow only `memex push` (MEMEX_PUSH=1) to that URL, with no likely secrets in
 the outgoing changes.
-Bypass only if you are sure (e.g. redacting a raw file yourself): git commit --no-verify
+Only the owner bypasses it, from their own terminal (git commit --no-verify), e.g. after redacting a raw file;
+the guard refuses --no-verify from agents.
 """
 import json
 import os
@@ -65,7 +66,8 @@ def scan(staged, check_conflicts=False):
               "Edit each file: keep both sides' facts, remove the <<<<<<< / ======= / >>>>>>> lines, then commit again.")
     if found:
         block("possible secrets", found,
-              "Remove them (store a pointer such as '1Password: <item>'), or use --no-verify if this is a false positive.")
+              "Remove them (store a pointer such as '1Password: <item>'). If this is a false positive, the owner commits "
+              "from their own terminal with --no-verify.")
 
 
 def framework():
@@ -103,7 +105,8 @@ def vault(top: Path):
                 if status != "A" and path.startswith("raw/")]
     if raw_hits:
         block("raw/ sources are immutable", raw_hits,
-              "Restore them (git restore --staged --worktree <file>) and annotate the wiki source page instead.")
+              "Annotate the wiki source page instead. The owner restores them (git restore --staged --worktree <file>) "
+              "or, for a deliberate change such as a redaction, commits from their own terminal with --no-verify.")
     scan(((path, oid) for path, status, _, oid in staged if status != "D"), check_conflicts=True)
 
 

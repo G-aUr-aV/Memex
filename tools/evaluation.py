@@ -28,7 +28,8 @@ class Case(NamedTuple):
         return hashlib.sha256(json.dumps(self[1:]).encode()).hexdigest()
 
 
-def cases(v, suite=None, *, holdout=None):
+def cases(v, suite=None, *, holdout=None, skipped=None):
+    """Benchmark rows. With a `skipped` list, an invalid row is noted there instead of failing the run."""
     path = holdout if holdout is not None else v / "meta/audit/search-benchmark.tsv"
     if not path.is_file() or path.is_symlink():
         if holdout is not None:
@@ -40,32 +41,39 @@ def cases(v, suite=None, *, holdout=None):
         return tuple(retrieval.WORD.findall(text.casefold()))
 
     if holdout is not None:
-        known = {question(c.query) for c in cases(v)}
+        known = {question(c.query) for c in cases(v)}  # strict: a malformed row may still hold a seen question
     seen = set()
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
-        fields = [s.strip() for s in line.split("\t")]
-        if len(fields) < 2 or not all(fields[:2]) or len(fields) > 6:
-            raise ValueError(f"invalid benchmark row at line {number}, expected 2–6 tab-separated columns")
-        query, page, kind, split, prompt, evidence = fields + [""] * (6 - len(fields))
+        try:
+            fields = [s.strip() for s in line.split("\t")]
+            if len(fields) < 2 or not all(fields[:2]) or len(fields) > 6:
+                raise ValueError(f"invalid benchmark row at line {number}, expected 2–6 tab-separated columns")
+            query, page, kind, split, prompt, evidence = fields + [""] * (6 - len(fields))
+            if holdout is not None:
+                key = question(query)
+                if not key or key in known:
+                    raise ValueError(f"empty or repeated holdout question at line {number} (including benchmark overlap)")
+            if evidence and (page == "-" or not retrieval.words(evidence)):
+                raise ValueError(f"invalid evidence target on benchmark line {number}")
+            case = Case(number, query, page, kind or ("none" if page == "-" else "known"),
+                        split or "legacy", prompt or page, evidence)
+            if case.key() in seen:
+                raise ValueError(f"duplicate benchmark case on line {number}")
+        except ValueError as e:
+            if skipped is None:
+                raise
+            skipped.append(str(e))
+            continue
         if holdout is not None:
-            key = question(query)
-            if not key or key in known:
-                raise ValueError(f"empty or repeated holdout question at line {number} (including benchmark overlap)")
             known.add(key)
-        if evidence and (page == "-" or not retrieval.words(evidence)):
-            raise ValueError(f"invalid evidence target on benchmark line {number}")
-        case = Case(number, query, page, kind or ("none" if page == "-" else "known"),
-                    split or "legacy", prompt or page, evidence)
-        if case.key() in seen:
-            raise ValueError(f"duplicate benchmark case on line {number}")
         seen.add(case.key())
         if not suite or suite == case.suite:
             yield case
 
 
-def engine(v, rows, name, grades, corpus, *, blind=False):
+def engine(v, rows, name, grades, corpus, *, blind=False, firsts=None):
     vecs = None
     if name == "hybrid":
         import vectors
@@ -75,14 +83,16 @@ def engine(v, rows, name, grades, corpus, *, blind=False):
             return {"unavailable": str(e)}
     hit1 = hit3 = false_pos = warned = 0
     misses, kinds, took = [], {}, []
-    for case, grade in zip(rows, grades):
+    for i, (case, grade) in enumerate(zip(rows, grades)):
         start = time.perf_counter()
         terms, hits, _, fallback = retrieval.search(v, case.query, "default", name, corpus=corpus, vecs=vecs)
         hits, _ = retrieval.fold_covered(hits)
-        weak = retrieval.weak(terms, hits, case.query)
+        weak = retrieval.weak(terms, hits, case.query, warning=True)
         took.append(time.perf_counter() - start)
         if fallback:
             return {"unavailable": fallback}
+        if firsts is not None and hits:
+            firsts[i]["search1"] = hits[0][1]["path"]
         if case.page == "-":
             false_pos += not weak
             grade["warned_or_empty"] = weak
@@ -122,23 +132,28 @@ def contains_evidence(claim, expected, *, source_only=False):
                for s in passages)
 
 
-def bench(v: Path, benchmark_only=False, suite=None, hybrid=False, holdout=None):
+def bench(v: Path, benchmark_only=False, suite=None, hybrid=False, holdout=None, skipped=None):
     if holdout is not None and (suite is not None or not benchmark_only):
         raise ValueError("use --holdout only in benchmark mode without --suite")
-    rows = list(cases(v, suite, holdout=holdout))
+    rows = list(cases(v, suite, holdout=holdout, skipped=skipped))
     if not rows:
         return None
     grades = [{} for _ in rows]
+    firsts = [{} for _ in rows]  # the page each check put first, so --compare can tell what moved
     corpus = list(retrieval.docs(v, "default"))
-    result = engine(v, rows, "keyword", grades, corpus, blind=holdout is not None)
+    result = engine(v, rows, "keyword", grades, corpus, blind=holdout is not None, firsts=firsts)
+    if skipped:
+        result["skipped"] = list(skipped)
     if holdout is not None:
         result["holdout"] = True
     keys = [row.key() for row in rows]
     result["case_set"] = hashlib.sha256("".join(sorted(keys)).encode()).hexdigest()
     wiki = Wiki(v)
     index = recall.prompt_pages(v)
-    for case, grade in zip(rows, grades):
+    for case, grade, first in zip(rows, grades, firsts):
         pages = brief(wiki, case.query, 3)["pages"]
+        if pages:
+            first["brief1"] = pages[0]["path"]
         if case.page == "-":
             grade["abstained"] = not any(p["claims"] for p in pages)
         else:
@@ -152,6 +167,8 @@ def bench(v: Path, benchmark_only=False, suite=None, hybrid=False, holdout=None)
                              source_phrase=any(contains_evidence(c, case.evidence, source_only=True) for c in claims))
         picks = recall.prompt_matches(v, case.query, index=index)[:recall.PROMPT_MAX_PAGES]
         titles = [d["title"] for d in picks]
+        if picks:
+            first["prompt1"] = picks[0]["path"]
         if case.prompt == "-":
             grade["quiet"] = not titles
         else:
@@ -171,20 +188,28 @@ def bench(v: Path, benchmark_only=False, suite=None, hybrid=False, holdout=None)
                             quiet=quiet, unwanted=quiet - total("quiet"))
     if hybrid or (not benchmark_only and (ml.feature("search", v)["engine"] == "hybrid"
                                            or (v / ".memex/vectors.json").exists())):
-        extra = [{} for _ in rows]
-        result["hybrid"] = engine(v, rows, "hybrid", extra, corpus, blind=holdout is not None)
+        extra, more = [{} for _ in rows], [{} for _ in rows]
+        result["hybrid"] = engine(v, rows, "hybrid", extra, corpus, blind=holdout is not None, firsts=more)
         if hybrid and "unavailable" in result["hybrid"]:
             raise ValueError("hybrid benchmark unavailable: " + result["hybrid"]["unavailable"])
-        for grade, other in zip(grades, extra):
+        for grade, other, first, page in zip(grades, extra, firsts, more):
             grade.update({"hybrid_" + key: value for key, value in other.items()})
+            first.update({"hybrid_" + key: value for key, value in page.items()})
     if benchmark_only:
         # Separate wiki and inbox drift from edits to the questions. Hash the
         # already loaded inputs in path order, independent of ranking or engine.
-        digest = hashlib.sha256()
+        digest, prints = hashlib.sha256(), {}
         for doc in sorted(corpus, key=lambda d: d["path"]):
-            digest.update(json.dumps([doc["path"], doc["fm"], doc["body"]], sort_keys=True).encode())
+            data = json.dumps([doc["path"], doc["fm"], doc["body"]], sort_keys=True).encode()
+            digest.update(data)
+            prints[doc["path"]] = hashlib.sha256(data).hexdigest()[:16]
         result["corpus"] = digest.hexdigest()
-        result["cases"] = [{"line": c.line, "key": k, "checks": g} for c, k, g in zip(rows, keys, grades)]
+        # Fingerprints of path and content only: no page names or questions leave the run.
+        result["pages"] = sorted(prints.values())
+        result["cases"] = [{"line": c.line, "key": k, "checks": g,
+                            "first": {check: prints.get(path) for check, path in f.items()},
+                            "target": sorted(prints[d["path"]] for d in corpus if d["title"] == c.page)}
+                           for c, k, g, f in zip(rows, keys, grades, firsts)]
     return result
 
 
@@ -206,13 +231,24 @@ FALLBACK = {"search1": "search3", "hybrid_search1": "hybrid_search3", "brief1": 
             "evidence1": "evidence", "prompt1": "prompt2"}
 
 
+def explained(case, check, before):
+    """A page added or edited since the baseline can explain a rank change: the one now first, or the
+    expected page itself. An unchanged page overtaking an unchanged target points at the ranking code."""
+    pages = [(case.get("first") or {}).get(check), *(case.get("target") or [])]
+    return any(isinstance(p, str) and p not in before for p in pages)
+
+
 def comparison(previous, current, *, strict=False):
-    """Keep gains and losses independent. Only a changed corpus can soften a rank loss."""
+    """Keep gains and losses independent. Only a page changed since the baseline can soften a rank loss."""
     if not isinstance(previous, dict) or not isinstance(previous.get("cases"), list) or not previous["cases"]:
         raise ValueError("expected a baseline from memex audit --benchmark-only --json")
     lookup = {case["key"]: case for case in current["cases"]}
+    before = previous.get("pages")
+    if before is not None and not (isinstance(before, list) and all(isinstance(p, str) for p in before)):
+        raise ValueError("invalid baseline pages")
+    before = set(before) if before is not None else None
     seen = set()
-    lost, rank_only, gained = [], [], []
+    lost, rank_only, moved, gained = [], [], [], []
     for old in previous["cases"]:
         if not isinstance(old, dict) or not isinstance(old.get("line"), int) or not isinstance(old.get("key"), str):
             raise ValueError("invalid baseline case")
@@ -234,16 +270,19 @@ def comparison(previous, current, *, strict=False):
             lost.append(f"line {new['line']} lost {', '.join(failed)}")
             if all(k in FALLBACK and checks.get(FALLBACK[k]) and now.get(FALLBACK[k]) for k in failed):
                 rank_only.append(lost[-1])
+                if before is not None and all(explained(new, k, before) for k in failed):
+                    moved.append(lost[-1])
         if improved:
             gained.append(f"line {new['line']} gained {', '.join(improved)}")
 
-    changes = dict(regressions=lost, rank_only=rank_only, improvements=gained, case_set_changed=seen != lookup.keys())
+    changes = dict(regressions=lost, rank_only=rank_only, explained=moved, improvements=gained,
+                   case_set_changed=seen != lookup.keys())
     if all(isinstance(r.get("corpus"), str) and r["corpus"] for r in (previous, current)):
         changes["corpus_changed"] = previous["corpus"] != current["corpus"]
     # Missing fingerprints, changed questions or an explicit strict run
     # preserve the original gate, even for first-place movement alone.
     allow_drift = not strict and not changes["case_set_changed"] and changes.get("corpus_changed", False)
-    changes["failed"] = bool(lost) and (not allow_drift or len(rank_only) < len(lost))
+    changes["failed"] = bool(lost) and (not allow_drift or len(moved) < len(lost))
     return changes
 
 

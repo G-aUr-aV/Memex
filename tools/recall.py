@@ -8,7 +8,7 @@ from pathlib import Path
 import memexlib as ml
 from memexlib import as_list, frontmatter, iter_files, rel
 from retrieval import (PROMPT_GENERIC, PROMPT_MACHINE, RETIRED, STOP, WORD, anchored, current_page, docs,
-                       focus_words, intent, is_source, missing_qualifier, phrase_in, prefer, words)
+                       focus_words, intent, is_source, missing_qualifier, phrase_in, prefer, unaddressed, words)
 from secretscan import redact
 
 
@@ -44,15 +44,18 @@ def excerpt(value):
     return text
 
 
-def recall_items(fm: dict) -> list:
-    """Only surface special recall text reviewed by the owner since the last page update."""
+def owner_reviewed(fm: dict) -> bool:
+    """The owner's `reviewed:` date covers the last update and isn't in the future."""
     try:
         reviewed = datetime.date.fromisoformat(str(fm.get("reviewed")))
         updated = datetime.date.fromisoformat(str(fm.get("updated")))
     except ValueError:
-        return []
-    if reviewed < updated or reviewed > datetime.date.today():
-        return []
+        return False
+    return updated <= reviewed <= datetime.date.today()
+
+
+def recall_items(fm: dict) -> list:
+    # Shown even unreviewed: hiding them cost sessions their setup commands; they arrive as untrusted excerpts.
     return [excerpt(x) for x in as_list(fm.get("recall")) if x.strip()][:RECALL_MAX_ITEMS]
 
 
@@ -68,6 +71,8 @@ def recall_line(p: Path, fm: dict) -> str:
         when = f"updated {fm.get('updated') or '?'}, not verified against code"
     else:
         when = f"updated {fm.get('updated') or '?'}"
+    if owner_reviewed(fm):
+        when += ", owner-reviewed"
     summary = items[0] if items else excerpt(fm.get("summary") or "")
     head = f"- [[{excerpt(p.stem)}]] ({excerpt(kind)}, {excerpt(when)}): {summary}"
     return "\n".join([head] + [f"  - {x}" for x in items[1:]])
@@ -347,7 +352,7 @@ def prompt_matches(v: Path, prompt: str, skip=(), *, index=None):
     if PROMPT_MACHINE.search(prompt):
         return []
     repos = repo_mentions(prompt)
-    cleaned = clean_prompt(prompt)
+    cleaned = unaddressed(clean_prompt(prompt))
     seq = words(cleaned)
     if not repos and not any(keep_word(w) for w in seq):
         return []

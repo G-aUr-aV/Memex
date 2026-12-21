@@ -26,15 +26,19 @@ vault pass, and with no vault configured every call passes.
              --remove-agents`) are the owner's to run; agents hand over the command. In the vault, raw
              `git push` and `git remote …` changes are blocked: `memex commit`/`memex push` sync it
 Shell commands get a best-effort check (rm, mv, sed -i, redirects, obsidian delete… naming protected
-files). Git history and the pre-commit hook remain the backstop.
+files). A here-document or here-string is checked as code only when a shell reads it; otherwise it is data,
+apart from the $(…) and `…` the shell runs in an unquoted one. Git history and the
+pre-commit hook remain the backstop.
 Exit 2 blocks the call and stderr is the reason: Claude Code, Codex and Hermes all accept this.
 """
-import glob
-import json
-import os
-import re
-import shlex
 import sys
+
+sys.dont_write_bytecode = False  # runs on every tool call: cache the modules below even under PYTHONDONTWRITEBYTECODE=1
+import glob  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import re  # noqa: E402
+import shlex  # noqa: E402
 
 FOLD = sys.platform == "darwin" or os.name == "nt"  # case-insensitive filesystems by default
 
@@ -73,8 +77,10 @@ OUTSIDE_SESSION = False  # set by evaluate(): the agent's session runs outside t
 DELETE_VERBS = {"rm", "rmdir", "unlink", "shred", "trash", "srm"}
 WRITE_VERBS = {"truncate", "tee"}
 COPY_VERBS = {"cp", "install", "rsync", "ln"}
-SHELLS = {"sh", "bash", "zsh", "dash"}
-INLINE = {"python": "-c", "python3": "-c", "perl": "-e", "node": "-e"}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
+STDIN_SHELLS = SHELLS | {"eval", "source", "."}  # run what they read on stdin as shell
+INLINE = {"python": "-c", "python3": "-c", "perl": "-e", "node": "-e", "ruby": "-e", "osascript": "-e"}
+HEREDOC = re.compile(r"""<<(-?)[ \t]*((?:[^\s;&|()<>'"\\]|\\.|'[^']*'|"[^"]*")+)""")
 PROTECTED_DIR = re.compile(r"(?<![\w.-])(?:notes|raw|journal|\.git|\.memex)/", re.I)
 SEPARATORS = ";&|()\n"
 REDIRECTS = {">", ">>", ">|", ">&", "&>", "&>>", "<>", "<", "<<", "<<<", "<&"}
@@ -148,6 +154,15 @@ def outside_target(tok, cwd):
         w = where(tok, cwd)
         if w:
             check_outside(w[0])
+
+
+def worktree(path):
+    """The git working tree that holds path, or None."""
+    while not os.path.exists(os.path.join(path, ".git")):
+        if os.path.dirname(path) == path:
+            return None
+        path = os.path.dirname(path)
+    return path
 
 
 def owner_path(r):
@@ -334,14 +349,85 @@ def check_move(r, top):
     check_owned(r)
 
 
+def arithmetic(text, i):
+    """Length of the (( … )) or $(( … )) at i, where << is a shift, not a here-document."""
+    depth = 0
+    for j in range(i, len(text)):
+        depth += {"(": 1, ")": -1}.get(text[j], 0)
+        if depth == 0 and text[j] == ")":
+            return j + 1 - i
+    return len(text) - i
+
+
+def shell_parts(text, body=False):
+    """Read shell text as the shell does: quotes, comments, $(…), `…`, arithmetic and here-documents.
+    Returns the text without comments and here-document bodies (each `<<WORD` becomes `<< \\0N`), the bodies
+    as [(text, literal)], and, for an unquoted here-document body (body=True), its top-level $(…) and `…`."""
+    out, bodies, pending, subs = [], [], [], []
+    stack = [("H" if body else "", None)]  # contexts: "" or "(" or "`" read as shell; "H" a body; quotes
+    i = 0
+    while i < len(text):
+        c, ctx, step = text[i], stack[-1][0], 1
+        if ctx in ("'", "$'"):
+            if c == "'":
+                stack.pop()
+            elif c == "\\" and ctx == "$'":
+                step = 2
+        elif c == "\\":
+            step = 2
+        elif c == '"' and ctx == '"':
+            stack.pop()
+        elif text.startswith("$((", i) or (text.startswith("((", i) and ctx in ("", "(", "`")):
+            step = arithmetic(text, i)
+        elif text.startswith("$(", i) or (c == "`" and ctx != "`"):
+            stack.append(("(" if c == "$" else "`", i + 1 + (c == "$")))
+            step = 1 + (c == "$")
+        elif (c == ")" and ctx == "(") or (c == "`" and ctx == "`"):
+            start = stack.pop()[1]
+            if start is not None and len(stack) == 1 and body:
+                subs.append(text[start:i])
+        elif ctx in ('"', "H"):
+            pass
+        elif c == "(" and ctx == "(":
+            stack.append(("(", None))
+        elif c == "#" and (i == 0 or text[i - 1] in " \t\n;&|()"):
+            end = text.find("\n", i)
+            i = len(text) if end < 0 else end
+            continue
+        elif c in "'\"" or text.startswith("$'", i):
+            stack.append((text[i:i + 2] if c == "$" else c, None))
+            step = 1 + (c == "$")
+        elif text.startswith("<<<", i):  # a here-string
+            step = 3
+        elif match := HEREDOC.match(text, i):
+            delimiter = re.sub(r"""\\(.)|['"]""", r"\1", match[2])
+            pending.append((len(bodies), delimiter, match[1] == "-"))
+            bodies.append(("", delimiter != match[2]))
+            out.append(f"<< \0{len(bodies) - 1} ")
+            i = match.end()
+            continue
+        elif c == "\n" and pending:  # the bodies start on the next line, in operator order
+            out.append(c)
+            i += 1
+            for n, delimiter, tabs in pending:
+                lines = []
+                while i < len(text):
+                    end = text.find("\n", i)
+                    end = len(text) if end < 0 else end
+                    line = text[i:end].lstrip("\t") if tabs else text[i:end]
+                    i = end + 1
+                    if line == delimiter:
+                        break
+                    lines.append(line)
+                bodies[n] = ("\n".join(lines), bodies[n][1])
+            pending = []
+            continue
+        out.append(text[i:i + step])
+        i += step
+    return "".join(out), bodies, subs
+
+
 def tokens(cmd, cwd):
-    # A quoted capture here-document is note data, including apostrophes and example commands.
-    header, _, body = cmd.partition("\n")
-    match = re.fullmatch(r"""\s*memex\s+capture\s+[^#;&|<>]*<<\s*(['"])(\w+)\1\s*""", header)
-    if match:
-        lines = body.split("\n")
-        if match[2] in lines:
-            cmd = "\n".join([header] + lines[lines.index(match[2]) + 1:])
     punctuation = SEPARATORS + "<>"
     lex = shlex.shlex(cmd, posix=True, punctuation_chars=punctuation)
     lex.whitespace = " \t\r"
@@ -362,28 +448,30 @@ def tokens(cmd, cwd):
 
 def protected(tok, cwd, tops, whole=False, owned=False):
     """Existing vault paths in tops, plus new notes and (when owned) managed and owner-only paths.
-    With whole=True, the vault itself or a folder containing it counts too (reported as ".")."""
+    With whole=True, the vault itself or a folder containing it counts too (reported as ".").
+    A glob counts for what it matches and for its literal name (quoted, or matching nothing)."""
     if not tok or tok.startswith("-") or not ROOT:
         return None
-    if any(c in tok for c in "*?["):  # a glob: check what it would match
-        pattern = os.path.join(cwd, os.path.expandvars(os.path.expanduser(tok)))
-        for match in glob.glob(pattern):
-            w = protected(match, cwd, tops, whole, owned)
-            if w:
+    names = [tok]
+    if any(c in tok for c in "*?["):
+        try:
+            names += glob.glob(os.path.join(cwd, os.path.expandvars(os.path.expanduser(tok))))
+        except re.error:  # an invalid range such as [6-1] matches nothing
+            pass
+    for name in names:
+        w = where(name, cwd)
+        if not w:
+            if whole and holds_vault(os.path.join(cwd, os.path.expandvars(os.path.expanduser(name)))):
+                return ".", "."
+            continue
+        r, top = w
+        if r == ".":
+            if whole:
                 return w
-        return None
-    w = where(tok, cwd)
-    if not w:
-        if whole and holds_vault(os.path.join(cwd, os.path.expandvars(os.path.expanduser(tok)))):
-            return ".", "."
-        return None
-    r, top = w
-    if r == ".":
-        return w if whole else None
-    if owned and (owner_path(r) or is_managed(r)):
-        return w
-    if top in tops and (top == "notes" or os.path.exists(os.path.join(ROOT, r))):
-        return w
+        elif owned and (owner_path(r) or is_managed(r)):
+            return w
+        elif top in tops and (top == "notes" or os.path.exists(os.path.join(ROOT, r))):
+            return w
     return None
 
 
@@ -455,10 +543,19 @@ def check_git(args, cwd):
     for i, option in enumerate(rest):
         if option == "--":
             break
-        if option.startswith("--output="):
-            check_output(option.partition("=")[2], cwd)
-        elif option == "--output" and i + 1 < len(rest):
-            check_output(rest[i + 1], cwd)
+        if option.startswith("--output=") or (option == "--output" and i + 1 < len(rest)):
+            target = option[len("--output="):] if "=" in option else rest[i + 1]
+            check_output(target, cwd)
+            # The vault's settings let git diff, log and show run unasked, so in the vault they only read.
+            if not OUTSIDE_SESSION and not where(target, cwd):
+                raise Deny("git --output here may only write inside the vault. Read the output directly instead.")
+    if sub == "diff" and not OUTSIDE_SESSION:  # with --no-index, or outside its repository, git diff reads any file
+        tree = None if "--no-index" in rest else worktree(os.path.realpath(cwd))
+        for a in rest:
+            path = os.path.realpath(os.path.join(cwd, os.path.expandvars(os.path.expanduser(a))))
+            if (not a.startswith("-") and not where(a, cwd) and (os.path.isfile(path) or os.path.isdir(path))
+                    and not (tree and fold(path + os.sep).startswith(fold(tree + os.sep)))):
+                raise Deny(f"git diff would read {a}, outside the vault. Use your file tools, which check permissions.")
     flags = [a for a in rest if a.startswith("-")]
     short = "".join(a[1:] for a in flags if not a.startswith("--"))
     if sub == "clean":
@@ -469,10 +566,15 @@ def check_git(args, cwd):
             raise Deny(f"this git clean could delete the Memex vault ({ROOT}), which sits inside this folder and "
                        "has no remote. Clean specific paths instead.")
     if targets_vault:
-        if hook_override or "--no-verify" in flags or (sub == "commit" and any(re.match(r"^-[aqsv]*n", a) for a in flags)):
+        # git takes any unambiguous prefix (--no-veri), and -n after other letters that take no value (-en, -on)
+        if hook_override or any(len(a) > 8 and "--no-verify".startswith(a) for a in flags) or (
+                sub == "commit" and any(re.match(r"^-[aeiopqsvz]*n", a) for a in flags)):
             raise Deny("vault git hooks must run. Use memex commit for vault changes.")
+        # git restore without --staged (or with --worktree) discards working-tree edits, like git checkout -- <path>.
+        restores_files = sub == "restore" and (
+            any(f.startswith("--w") for f in flags) or "W" in short or not ("--staged" in flags or "S" in short))
         if (sub in ("checkout", "switch") or (sub == "reset" and {"--hard", "--merge", "--keep"}.intersection(flags))
-                or (sub == "stash" and rest[:1] not in (["list"], ["show"]))):
+                or (sub == "stash" and rest[:1] not in (["list"], ["show"])) or restores_files):
             raise Deny(f"git {sub} can replace protected vault files. Leave this operation to the owner.")
         if sub == "push":
             raise Deny("the vault isn't pushed with git push: `memex commit` syncs it (or `memex push`), and only to "
@@ -497,14 +599,17 @@ def check_git(args, cwd):
 
 
 def command_words(segment, cwd):
-    """Check redirections and unwrap common command prefixes. xargs adds paths we cannot see."""
-    words = []
+    """Check redirections and unwrap common command prefixes. xargs adds paths we cannot see.
+    Also returns what the command reads on stdin: here-document placeholders and here-strings."""
+    words, stdin = [], []
     it = iter(segment)
     for word in it:
         if word in REDIRECTS:
             target = next(it, "")
-            if ">" in word:
+            if ">" in word and not (word == ">&" and re.fullmatch(r"\d+-?|-", target)):  # 2>&1, >&2, 2>&-: no file
                 check_output(target, cwd)
+            elif word in ("<<", "<<<"):
+                stdin.append((word, target))
         else:
             words.append(word)
     dynamic = False
@@ -522,20 +627,45 @@ def command_words(segment, cwd):
                     break
         else:
             break
-    return words, dynamic
+    return words, dynamic, stdin
+
+
+def check_program(program, cwd):
+    # Inline code isn't shell syntax. Refuse explicit protected paths, without trying
+    # to interpret arbitrary programs or dynamically constructed paths.
+    if (where(cwd, cwd) or fold(ROOT) in fold(program)) and PROTECTED_DIR.search(program):
+        raise Deny("can't check an inline program using protected vault paths. Use a direct read or Memex command.")
+
+
+def check_input(text, literal, readers, cwd, depth):
+    """Text a pipeline reads on stdin (a here-document body or here-string) is code only for a shell that reads
+    it. Otherwise it is data, interpreter programs included (like script files, which the guard doesn't read), but
+    the shell runs an unquoted body's $(…) and `…`."""
+    if depth >= 3:
+        return
+    if readers & STDIN_SHELLS:
+        check_shell(text, cwd, depth + 1)
+        return
+    if not literal:
+        for command in shell_parts(text, body=True)[2]:
+            check_shell(command, cwd, depth + 1)
 
 
 def check_shell(cmd, cwd, depth=0):
+    # shortcut: $(…) and `…` inside double quotes ("$(rm x)") run unchecked; check them per segment if agents write that way
+    text, bodies, _ = shell_parts(cmd)
     seg, segs = [], []
-    for t in tokens(cmd, cwd):
+    for t in tokens(text, cwd):
         if t and t in SEPARATORS:
-            segs.append(seg)
+            segs.append((seg, t))
             seg = []
         else:
             seg.append(t)
-    segs.append(seg)
-    for seg in segs:
-        words, dynamic = command_words(seg, cwd)
+    segs.append((seg, ""))
+    feeds = []  # per segment: (command name, what it reads on stdin, cwd)
+    for seg, _ in segs:
+        words, dynamic, stdin = command_words(seg, cwd)
+        feeds.append((os.path.basename(words[0]) if words else "", stdin, cwd))
         if not words:
             continue
         verb, args = os.path.basename(words[0]), words[1:]
@@ -550,12 +680,8 @@ def check_shell(cmd, cwd, depth=0):
                     check_shell(args[i + 1], cwd, depth + 1)
                     break
             continue
-        # Inline code isn't shell syntax. Refuse explicit protected paths, without trying
-        # to interpret arbitrary programs or dynamically constructed paths.
         if verb in INLINE and INLINE[verb] in args:
-            program = " ".join(args)
-            if (where(cwd, cwd) or fold(ROOT) in fold(program)) and PROTECTED_DIR.search(program):
-                raise Deny("can't check an inline program using protected vault paths. Use a direct read or Memex command.")
+            check_program(" ".join(args), cwd)
         inplace = verb in ("sed", "gsed", "perl") and any(
             a.startswith("-i") or a == "--in-place" or (verb == "perl" and re.match(r"^-[a-z]*i", a)) for a in args)
         if dynamic and (inplace or verb in DELETE_VERBS | WRITE_VERBS | COPY_VERBS | {"mv"}):
@@ -615,6 +741,16 @@ def check_shell(cmd, cwd, depth=0):
                     check_move(*w)
                 else:
                     check_owned(w[0])
+    for k, (_, stdin, at) in enumerate(feeds):
+        readers, j = {feeds[k][0]}, k  # a pipeline passes stdin on: cat <<'EOF' | sh
+        while segs[j][1] == "|" and j + 1 < len(feeds):
+            j += 1
+            readers.add(feeds[j][0])
+        for op, target in stdin:
+            if op == "<<<":
+                check_input(target, True, readers, at, depth)
+            elif target[:1] == "\0":
+                check_input(*bodies[int(target[1:])], readers, at, depth)
 
 
 def find_named(name):
