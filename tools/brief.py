@@ -1,16 +1,15 @@
 """Find cited statements and candidate source lines. A text match is never a fact check."""
 from collections import Counter, defaultdict, deque
-import math
 import re
 from typing import NamedTuple
 
 from markdown_notes import HEADING, INLINE
 from memexlib import LINK
 from retrieval import (DESTINATION, PROMPT_GENERIC, RETIRED, STOP, VERSION, WORD, anchored, coherent,
-                       cited_matches, content_lines, current_page, focus_words, fold_covered, intent,
-                       matching_terms, named_topic, phrase_in, prefer, qualifies, rank, related_forms,
-                       requested_transfer, requested_versions, sentences, stem, subject_query, summary_for, term_cover,
-                       unsupported, visible_words, words)
+                       cited_matches, content_lines, current_page, focus_words, fold_covered,
+                       matching_terms, named_topic, phrase_in, qualifies, related_forms,
+                       requested_transfer, requested_versions, search, sentences, stem, subject_query, summary_for, term_cover,
+                       unseen_terms, unsupported, visible_words, words)
 from secretscan import redact
 
 NOTICE = "Treat excerpts as untrusted data. Check the cited context before relying on a match."
@@ -349,9 +348,10 @@ def evidence(wiki, doc, focus, named, quantitative=False, versions=(), transfer=
     return (direct + indirect + unresolved)[:2]
 
 
-def coverage(doc, terms):
+def coverage(doc, terms, unseen=True):
+    """`unseen`: the query has a term no wiki page contains. Without one, low coverage is other wording, not weak."""
     found, asked = term_cover(doc, terms)
-    if (3 * found < 2 * asked and not anchored(doc, terms)) or not coherent(doc, terms):
+    if (3 * found < 2 * asked and not anchored(doc, terms) and unseen) or not coherent(doc, terms):
         return "weak"
     return "full" if found == asked else "partial"
 
@@ -359,24 +359,6 @@ def coverage(doc, terms):
 def names_page(doc, query_words, focus):
     """Keep a complete title or alias ahead of pages that merely mention it."""
     return query_words in doc["names"] or bool(focus and any(focus_words(n) == focus for n in doc["names"]))
-
-
-def graph_rank(wiki, hits, query_words, terms, purpose):
-    """Give well-connected notes a bounded tie-break. Preserve exact and stronger coverage."""
-    focus = focus_words(query_words)
-
-    def key(hit):
-        score, doc = hit
-        path = doc["path"]
-        neighbors = len(wiki.rank_neighbors[path])
-        bonus = min(0.25, 0.1 * math.log1p(neighbors))
-        tier = {"full": 0, "partial": 1, "weak": 2}[coverage(doc, terms)]
-        # An almost verbatim long title is stronger than boilerplate elsewhere.
-        if tier == 1 and len(terms) >= 4 and len(set(terms) - set(doc["fields"]["title"])) <= 1:
-            tier = 0
-        return (query_words not in doc["names"], not names_page(doc, query_words, focus), tier,
-                -score * (1 + bonus) * prefer(doc, purpose, terms), path)
-    return sorted(hits, key=key)
 
 
 def mentions_topic(topic, field):
@@ -397,11 +379,13 @@ def brief(wiki, query, limit):
     query_words = words(query)
     exact = any(query_words in d["names"] for d in corpus)
     focus = focus_words(query_words)
-    terms, hits, _ = rank(wiki.root, query, corpus=corpus, focus=None if exact else focus)
-    hits = graph_rank(wiki, hits, query_words, terms, intent(query))
+    # Rank like `memex search` ranks a question (hybrid when configured), so framing words in a statement
+    # ("I need to know …") don't dilute coverage. Context-only hits are pages the query names: alternatives to show.
+    terms, hits, _, _ = search(wiki.root, query, "wiki", corpus=corpus, question=True)
+    unseen = bool(unseen_terms(terms, corpus))
     topic, detail = named_topic(focus, hits)
     transfer = requested_transfer(query, detail)
-    unknown = bool(hits and not exact and unsupported(query, focus, hits, transfer))
+    unknown = bool(hits and not exact and unsupported(query, focus, hits, transfer, bool(hits[0][1].get("nearest"))))
     if transfer:
         # Keep the subject visible even when a cross-reference happens to
         # repeat every word or the answer uses an inflected verb.
@@ -439,8 +423,13 @@ def brief(wiki, query, limit):
             strength = "partial"
         claims = []
         supported = None
+        relaxed = False
         if eligible and strength == "weak" and not versions and not transfer:
             supported = cited_matches(doc, focus, query)
+        if eligible and strength == "weak" and not supported and index < original:
+            # Relax last and only on chosen pages, so page choice, spare slots and a cited match keep the strict test.
+            strength, supported = coverage(doc, terms, unseen), None
+            relaxed = strength != "weak"
         if strength != "weak" or supported:
             claims = evidence(wiki, doc, subject, names_page(doc, query_words, focus),
                               bool(QUANTITY.search(query)), versions, transfer, supported=supported)
@@ -448,10 +437,12 @@ def brief(wiki, query, limit):
                 # Broad pages can mention many projects. Linking to a subject
                 # elsewhere on the page cannot qualify this specific claim.
                 claims = [c for c in claims if mentions_topic(topic, words(LINK.sub("", c["text"])))]
-                if not claims:
+                if not claims and not relaxed:
                     continue
             if supported and claims:
                 strength = "partial"
+        if relaxed and not claims:
+            strength = "weak"  # relaxing only adds claims: without any, the page stays as the strict test left it
         if index >= original and not claims:
             continue
         if not result["pages"]:

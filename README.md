@@ -230,7 +230,7 @@ sequenceDiagram
 - **Recall at session start**:
   - works in any repo whose project or system page has `repo:` (git remote `owner/name` or folder name);
   - prints at most 15 lines. If a project has pending captures, a count points the agent to `memex search --in inbox <repo or page name>`. The hook omits inbox filenames and bodies.
-  - when several pages match, shows up to `recall.max_pages` (3): playbooks first, then the closest repo match, then the most recently updated. Hook excerpts are untrusted data. The hook shows a page's `recall:` text only when the owner's `reviewed:` date covers the last update. Otherwise it uses the summary. A `recall:` line over 240 characters is cut at a word and ends in `…`, and a block over the line budget says how many lines were cut, so a cut command never looks complete.
+  - when several pages match, shows up to `recall.max_pages` (3): playbooks first, then the closest repo match, then the most recently updated. Hook excerpts are untrusted data. The hook shows a page's `recall:` lines (else its summary) and marks a page whose `reviewed:` date covers the last update as owner-reviewed. A `recall:` line over 240 characters is cut at a word and ends in `…`, and a block over the line budget says how many lines were cut, so a cut command never looks complete.
 - **Session ledger at session end**:
   - records which session ran where, without a model call and in well under a second;
   - skips vault sessions and the folders listed in `harvest.exclude`.
@@ -265,7 +265,7 @@ The summary separates gains, first-place shifts and lost coverage. On an unchang
 
 Settings live in `.memex/vault.json` (`recall`, `harvest`, `backup`, `search`).
 
-**Hybrid search (optional).** `memex search` ranks by keywords (BM25). It can also rank by meaning and fuse the two lists with reciprocal rank fusion, so a paraphrase finds a page that shares none of its words. The embeddings come from a model on this machine through [Ollama](https://ollama.com); the URL must be `localhost`, so no page text or query leaves it.
+**Hybrid search (optional).** `memex search` ranks by keywords (BM25). It can also rank by meaning and fuse the two scores (80% meaning, 20% keywords, each scaled to the query's best), so a paraphrase finds a page that shares none of its words. `memex brief` ranks the same way. The embeddings come from a model on this machine through [Ollama](https://ollama.com); the URL must be `localhost`, so no page text or query leaves it.
 1. `ollama pull embeddinggemma`, then `memex index --vectors` (one vector per wiki page, kept in the machine-local `.memex/vectors.json`).
 2. Compare on your own vault before switching: add queries to `meta/audit/search-benchmark.tsv` (`query<TAB>page title<TAB>kind`, with `-` as the page for a query the wiki can't answer), and `memex audit` reports both engines' top-1 and top-3 hits, no-answer queries answered anyway, and median and p95 time. Try one query with `memex search --engine hybrid <terms>`.
 3. If hybrid finds what keywords miss, loses nothing and is fast enough, set `"search": {"engine": "hybrid"}` in `.memex/vault.json`.
@@ -392,7 +392,7 @@ Codex's global `SessionEnd` hook uses its supported maximum timeout of 3 seconds
 
 ## Guardrails
 
-The same guard runs for Claude Code, Codex and Hermes. It checks file tools and recognizes common shell commands. Arbitrary programs, dynamic paths and shell expansion can escape its checks. Use a host sandbox or a separate account for untrusted code. In Claude Code, Git diff, log and show now require confirmation because these commands can write files.
+The same guard runs for Claude Code, Codex and Hermes. It checks file tools and recognizes common shell commands. Arbitrary programs, dynamic paths and shell expansion can escape its checks. Use a host sandbox or a separate account for untrusted code. Git diff, log and show run without confirmation; in a vault session the guard refuses their `--output` outside the vault and diffs of files outside it.
 
 ```mermaid
 flowchart LR

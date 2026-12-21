@@ -35,3 +35,4 @@ python3 tools/test_memex.py   # temporary framework copy + vault, fake HOME and 
 bash -n setup.sh tools/setup-qmd.sh
 memex sync                     # render your change into your own vault (a new vault session also does this)
 ```
+For a change to search, brief or recall, run `memex audit --benchmark-only --json > "$baseline"` before it and `memex audit --benchmark-only --compare "$baseline" --strict` after it, on each machine's vault (add `--hybrid` to both when the vault uses hybrid search). Keep the change only if no hit@1, hit@2 or hit@3 count in the summary drops on either machine, and report the cause of every loss the comparison lists. Never add a special case just to win back one benchmark line.

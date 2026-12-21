@@ -24,7 +24,7 @@ def cmd_search(a):
     folded = 0
     if not a.all_sources:
         hits, folded = fold_covered(hits)
-    uncertain = weak(terms, hits, query)
+    uncertain = weak(terms, hits, query, warning=True)
     versions = requested_versions(query, hits)
     if a.json:
         print(json.dumps(redacted([{"weak": uncertain or bool(d.get("context_only")), "context_only": bool(d.get("context_only")),

@@ -372,7 +372,21 @@ def frontmatter(text: str):
         if ":" in line:
             k, v = line.split(":", 1)
             key = k.strip()
-            v = re.sub(r"\s+#.*$", "", v) if not v.strip().startswith(("\"", "'")) else v
+            s = v.strip()
+            if s.startswith("["):  # a # in a quoted item ("PR #12") is text: only what follows the list can be a comment
+                depth, quote = 0, None
+                for i, ch in enumerate(s):
+                    if quote:
+                        quote = None if ch == quote else quote
+                    elif ch in "\"'":
+                        quote = ch
+                    elif ch in "[]":
+                        depth += 1 if ch == "[" else -1
+                        if not depth:
+                            v = s[:i + 1]
+                            break
+            elif not s.startswith(("\"", "'")):
+                v = re.sub(r"\s+#.*$", "", v)
             data[key] = parse_scalar(v) if v.strip() else ""
     return data, text[m.end():]
 

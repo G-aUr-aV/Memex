@@ -20,6 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import memexlib as ml  # noqa: E402
+from markdown_notes import FENCE  # noqa: E402
 from secretscan import redact  # noqa: E402
 
 try:
@@ -82,9 +83,26 @@ def record(v: Path, payload: dict, agent: str) -> bool:
     return True
 
 
+def instant(ts):
+    """A comparable time from a transcript stamp (UTC, often with Z) or a ledger stamp (local time)."""
+    try:
+        t = datetime.datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.astimezone()
+
+
+def grew(rec, harvested):
+    """True when the transcript has content newer than its harvest. Closing or reopening a thread adds none.
+    Harvests recorded before `upto` existed are compared with the time they were marked."""
+    last = instant(digest(rec.get("transcript_path"))["last"])
+    since = instant(harvested.get("upto") or harvested.get("ts"))
+    return bool(last and since and last > since)
+
+
 def load(v: Path):
     """Sessions from the ledger, oldest first: the latest record per session id, plus its harvest record."""
-    sessions, done = {}, {}
+    sessions, done, resumed = {}, {}, set()
     path = v / LEDGER
     for line in (path.read_text(encoding="utf-8", errors="ignore").splitlines() if path.exists() else []):
         try:
@@ -99,10 +117,15 @@ def load(v: Path):
             first = prior.get("first_ts", rec.get("ts"))
             if not rec.get("transcript_path") and prior.get("transcript_path"):
                 rec["transcript_path"] = prior["transcript_path"]
-            done.pop(sid, None)  # a resumed thread may contain new findings
+            if sid in done:
+                resumed.add(sid)
             sessions[sid] = {**rec, "first_ts": first}
         elif rec.get("event") == "harvested":
             done[sid] = rec
+            resumed.discard(sid)
+    for sid in resumed:
+        if grew(sessions[sid], done[sid]):
+            del done[sid]  # a resumed thread with new turns may contain new findings
     # Time-ordered identifiers often share the first eight characters. Comparing
     # adjacent sorted IDs suffices to distinguish even sessions started together.
     ids = sorted(sessions)
@@ -126,8 +149,9 @@ def find(v: Path, prefix: str):
     return hits[0]
 
 
-def mark(v: Path, session_id: str, result: str):
-    append(v, {"event": "harvested", "ts": now(), "session_id": session_id, "result": result})
+def mark(v: Path, session_id: str, result: str, upto: str = ""):
+    """`upto` is the transcript's last content stamp, so a later end without new turns keeps the session closed."""
+    append(v, {"event": "harvested", "ts": now(), "session_id": session_id, "result": result, "upto": upto})
 
 
 # ---------- transcripts ----------
@@ -235,15 +259,32 @@ def command_event(payload):
 
 
 def owner_text(text):
-    """Codex also sends workspace instructions and skill bodies in the user role."""
+    """Codex also sends workspace instructions and skill bodies in the user role. Claude Code marks an
+    interrupted turn with a fixed text of its own."""
     text = unwrap(text)
-    if text.startswith(("# AGENTS.md instructions", "<skill>", "<agent-message")) or WRAPPER.match(text):
+    if (text.startswith(("# AGENTS.md instructions", "<skill>", "<agent-message")) or WRAPPER.match(text)
+            or INTERRUPTED.fullmatch(text)):
         return ""
     return text
 
 
-MEMORY_CUE = re.compile(r"\b(?:memex|memorize|remember\s+(?:for|this|that|my))\b|\b(?:save|store|capture|recall|check)\b"
-                        r"[^\n]{0,60}\b(?:memory|wiki|knowledge base)\b", re.I)
+INTERRUPTED = re.compile(r"\[Request interrupted by user[^\]\n]*\]")
+
+
+def from_owner(obj):
+    """Claude Code also writes compaction summaries, host notices and relayed agent or task messages in the
+    user role. Their provenance fields say so; records from before those fields existed count as the owner's."""
+    origin = obj.get("origin")
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    return not (obj.get("isMeta") or obj.get("isCompactSummary") or kind not in (None, "human")
+                or obj.get("turnOrigin") not in (None, "human"))
+
+
+# An explicit request to keep something. Naming Memex, or a product's own memory feature, is not one.
+MEMORY_CUE = re.compile(
+    r"(?<!not )(?<!n't )(?<!n’t )\b(?:memori[sz]e|remember\s+(?:this|that|my|for))\b"
+    r"|\b(?:save|store|capture|add|include|record|keep|put|note|write)\b[^\n.?!]{0,40}?\b(?:in|to|into)\s+"
+    r"(?:(?:my|the|our|your)\s+)?(?:memex|memory|wiki|knowledge\s*base)\b", re.I)
 
 
 COMMITMENT = (
@@ -258,13 +299,11 @@ DECISION_CUE = re.compile(
 
 # Reviewing past sessions can tolerate leads. Interrupting a live turn needs
 # stronger evidence, such as a direct choice at the start of a sentence.
-# Switching context is routine. Look for a standing scope, identity change
-# or explicit replacement in the same sentence, without guessing branch names.
+# Switching context is routine. Only a stated standing scope in the same
+# sentence makes a switch lasting; what is being switched is never the signal.
 LASTING_SWITCH = (
     r"let['’]s switch\b[^.!?]*\b(?:permanently|going forward|from now on|by default|"
-    r"as (?:my|our|the) (?:default|standard)|across (?:all |my |our )?projects|"
-    r"(?:branding|brand identity)(?=[,.!]|$)|and (?:remove|retire|replace|drop) "
-    r"(?:the |our )?(?:old|previous|existing|fork|copy))")
+    r"as (?:my|our|the) (?:default|standard)|across (?:all |my |our )?projects)")
 DIRECT_CHOICE = re.compile(
     rf"(?:^|[.!]\s+)(?:(?:ok(?:ay)?|yes|please)[, ]+)?(?:{COMMITMENT}|{LASTING_SWITCH})\b", re.I)
 SKIP_CHOICE = re.compile(
@@ -359,8 +398,8 @@ def digest(path) -> dict:
 def _digest(path) -> dict:
     """Extract what a session did. Never raises for odd content; a missing file gives an empty digest."""
     d = {"prompts": [], "turns": [], "files": [], "commands": [], "commits": [], "final": "", "tool_calls": 0,
-         "started": "", "ended": "", "branch": "", "missing": False, "unparsed": False, "attempted": False,
-         "memory_cue": False, "turn_count": 0}
+         "started": "", "ended": "", "last": "", "branch": "", "missing": False, "unparsed": False,
+         "attempted": False, "memory_cue": False, "turn_count": 0}
     p = transcript_path(path)
     if not p or not p.is_file() or p.is_symlink():
         d["missing"] = True
@@ -371,6 +410,9 @@ def _digest(path) -> dict:
         d["redactions"] = sorted(set(d.get("redactions", [])) | set(labels))
         return text
 
+    def touch():  # the stamp of the latest turn, answer or tool call: metadata the app appends later has none
+        d["last"] = ts or d["last"]
+
     def prompt(t):
         t = owner_text(t or "")
         if not t:
@@ -379,6 +421,7 @@ def _digest(path) -> dict:
             d["memory_cue"] = True
         t = scrub(t)
         clipped = t[:MAX_PROMPT_CHARS] + ("…" if len(t) > MAX_PROMPT_CHARS else "")
+        touch()
         if d["prompts"] and d["prompts"][-1] == clipped and not d["turns"][-1]["answer"]:
             return
         d["turn_count"] += 1
@@ -395,6 +438,7 @@ def _digest(path) -> dict:
         if not t:
             return
         t = scrub(t)
+        touch()
         d["final"] = t
         if d["turns"]:  # the agent's last words in each turn usually hold the finding, not just the final reply
             d["turns"][-1]["answer"] = t[:MAX_ANSWER_CHARS] + ("…" if len(t) > MAX_ANSWER_CHARS else "")
@@ -428,6 +472,7 @@ def _digest(path) -> dict:
 
     def tool(name, inp):
         d["tool_calls"] += 1
+        touch()
         name = str(name or "")
         if name.rsplit(".", 1)[-1] == "exec" and isinstance(inp, dict) and isinstance(inp.get("input"), str):
             code_mode(inp["input"])
@@ -457,12 +502,14 @@ def _digest(path) -> dict:
             if (event.get("type") == "item_completed" and isinstance(change, dict)
                     and change.get("type") == "FileChange" and change.get("status") == "completed"):
                 known += 1
+                touch()
                 for file in change.get("changes") or {}:
                     if isinstance(file, str):
                         add_file(file)
             item = command_event(event)
             if item:
                 known += 1
+                touch()
                 cmd = _shell(item["command"])
                 if "capture" in memex_ops(cmd):
                     d["attempted"] = True
@@ -478,7 +525,8 @@ def _digest(path) -> dict:
             if msg.get("role") == "user":
                 if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
                     continue
-                prompt(_text(content))
+                if from_owner(obj):
+                    prompt(_text(content))
             elif msg.get("role") == "assistant" and isinstance(content, list):
                 for b in content:
                     if not isinstance(b, dict):
@@ -529,6 +577,20 @@ def can_skip(rec, d):
         len(receipts(t)) >= t["memex_ops"].count("capture") for t in caps)
 
 
+def quote(text):
+    """Transcript text as a blockquote, so its own headings and code fences stay inside the turn they came from.
+    A clipped excerpt can end inside a code block: close it with the same marker, at least as long."""
+    lines, fence = text.splitlines(), ""
+    for line in lines:
+        m = FENCE.match(line)
+        if fence:
+            if m and m[1].startswith(fence) and not line[m.end():].strip():
+                fence = ""
+        elif m and not (m[1][0] == "`" and "`" in line[m.end():]):  # a backtick in the info string: inline code
+            fence = m[1]
+    return "\n".join("> " + line if line else ">" for line in lines + ([fence] if fence else []))
+
+
 def render(rec: dict, d: dict, domain: str):
     """(file name, markdown, redacted labels) for a session digest, ready for inbox/."""
     short = rec.get("ref") or rec["session_id"][:8]
@@ -549,11 +611,11 @@ def render(rec: dict, d: dict, domain: str):
         body.append(f"({d['turn_count'] - len(d['turns'])} intermediate turns omitted.)")
     for turn in d["turns"]:
         i = turn["number"]
-        body += [f"## Turn {i}", f"**Owner:** {turn['prompt']}", ""]
+        body += [f"## Turn {i}", "**Owner:**", quote(turn["prompt"]), ""]
         if turn["answer"]:
-            body += [f"**Agent:** {turn['answer']}", ""]
+            body += ["**Agent:**", quote(turn["answer"]), ""]
     if not d["turns"] and d["final"]:
-        body += ["## Final message", d["final"], ""]
+        body += ["## Final message", quote(d["final"]), ""]
     sections = [("Files changed", [f"- `{f}`" for f in d["files"]]),
                 ("Commands", [f"- `{c}`" for c in d["commands"]]),
                 ("Commits", [f"- `{c}`" for c in d["commits"]])]

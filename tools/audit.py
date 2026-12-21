@@ -36,7 +36,7 @@ import memexlib as ml  # noqa: E402
 import retrieval
 import memory_audit
 from evaluation import bench, comparison, review_lines
-from sessions import capture_title, memex_ops, owner_text, receipts, zstd
+from sessions import capture_title, from_owner, memex_ops, owner_text, receipts, zstd
 import recall  # noqa: E402
 import audit_codex  # noqa: E402
 from secretscan import redact  # noqa: E402
@@ -128,7 +128,7 @@ def parse(fn: Path, agent="claude") -> dict:
             content = (d.get("message") or {}).get("content") or []
             owner = owner_text(text_of([c for c in content if isinstance(c, dict) and c.get("type") == "text"]
                                        if isinstance(content, list) else content))
-            if not d.get("isMeta"):
+            if from_owner(d):
                 memory_audit.owner_prompt(s, owner, when)
             for c in content:
                 if isinstance(c, dict) and c.get("type") == "tool_result":
@@ -404,11 +404,13 @@ def previous(v: Path, window: str):
             rows.append(json.loads(line))
         except ValueError:
             pass
-    rows = [r for r in rows if r.get("window") != window and r.get("schema_version") == 4]
+    # Schema 2 rows cover the same agents and define the trend keys as schema 4 does; render() shows
+    # a benchmark trend only for the same case set. Unversioned rows covered Claude Code alone.
+    rows = [r for r in rows if r.get("window") != window and r.get("schema_version") in (2, 4)]
     return rows[-1] if rows else None
 
 
-def benchmark_lines(b, trend=lambda key: ""):
+def benchmark_lines(b, trend=lambda key: "", skipped=()):
     out = []
 
     def bench_line(e):
@@ -443,6 +445,10 @@ def benchmark_lines(b, trend=lambda key: ""):
         elif hy:
             out.append(f"- Hybrid search, same queries: hit@1 {hy['hit1']}/{hy['queries']}, hit@3 "
                        f"{hy['hit3']}/{hy['queries']}" + bench_line(hy))
+    if skipped:
+        more = f"; and {len(skipped) - 10} more" if len(skipped) > 10 else ""
+        out.append(f"- Benchmark rows skipped as invalid ({len(skipped)}), fix them in "
+                   f"meta/audit/search-benchmark.tsv: {'; '.join(skipped[:10])}{more}")
     return out
 
 
@@ -481,7 +487,7 @@ def render(r: dict) -> str:
                    + ", ".join(f"[[{p}]] ({n} sessions)" for p, n in m["recall_unopened"]))
     if "interactive" in r:
         out += ["", *memory_audit.lines(r["interactive"]), ""]
-    out.extend(benchmark_lines(b, trend))
+    out.extend(benchmark_lines(b, trend, r.get("bench_skipped", ())))
     out += ["", "## Re-discovery",
             f"- Captures repeating an earlier capture from another session: {m['recaptured']}{trend('recaptured')}"
             + (f"; top: {', '.join(f'{t} (x{n})' for t, n in m['recaptured_topics'])}" if m["recaptured_topics"] else ""),
@@ -548,10 +554,12 @@ def main(argv=None):
     if a.benchmark_only:
         if a.since or a.until or a.days is not None or a.lookups or a.report or a.record:
             ap.error("--benchmark-only accepts only --json, --suite, --holdout, --hybrid, --compare and --strict")
+        skipped = [] if a.holdout is None else None  # a holdout stays all-or-nothing
         try:
-            result = bench(v, benchmark_only=True, suite=a.suite, hybrid=a.hybrid, holdout=a.holdout)
-            if not result and (a.suite or a.holdout or a.compare or a.hybrid):
-                ap.error("no benchmark cases selected")
+            result = bench(v, benchmark_only=True, suite=a.suite, hybrid=a.hybrid, holdout=a.holdout, skipped=skipped)
+            if not result and (skipped or a.suite or a.holdout or a.compare or a.hybrid):
+                ap.error("no benchmark cases selected" + ("; invalid rows skipped: " + "; ".join(skipped)
+                                                          if skipped else ""))
             if a.compare:
                 baseline = json.loads(a.compare.read_text(encoding="utf-8"))
                 result.update(comparison(baseline, result, strict=a.strict))
@@ -562,7 +570,7 @@ def main(argv=None):
         elif result:
             if a.holdout:
                 print("Holdout only. Line numbers refer to the separate TSV.")
-            print("\n".join([*benchmark_lines(result), *review_lines(result)]))
+            print("\n".join([*benchmark_lines(result, skipped=skipped), *review_lines(result)]))
             if a.compare:
                 print("Benchmark cases changed." if result["case_set_changed"] else "Same benchmark cases.")
                 if "corpus_changed" not in result:
@@ -571,10 +579,12 @@ def main(argv=None):
                     print("Search corpus changed. Compare both versions on the same wiki and inbox to isolate code changes.")
                 else:
                     print("Same search corpus.")
-                rank_only = set(result["rank_only"])
-                print(f"{len(result['regressions'])} case(s) with losses or missing, {len(rank_only)} rank only")
+                rank_only, moved = set(result["rank_only"]), set(result["explained"])
+                print(f"{len(result['regressions'])} case(s) with losses or missing, {len(rank_only)} rank only, "
+                      f"{len(moved)} of them after a page added or edited since the baseline")
                 for line in result["regressions"]:
-                    print(line + (" (rank only)" if line in rank_only else ""))
+                    print(line + (" (rank only, a changed page explains it)" if line in moved else
+                                  " (rank only, no changed page explains it)" if line in rank_only else ""))
                 print(f"{len(result['improvements'])} case(s) with gains", *result["improvements"], sep="\n")
                 print("Comparison failed." if result["failed"] else "Comparison passed.")
         else:
@@ -605,15 +615,16 @@ def main(argv=None):
         return 0
     m = measure(sessions, v)
     m["hot_files"] = hot_files(sessions)
+    skipped = []  # invalid rows are reported, never a reason to lose the week's record
     try:
-        b = bench(v)
+        b = bench(v, skipped=skipped)
     except ValueError as e:
         ap.error(clean(str(e)))
     m["bench_hit1"], m["bench_hit3"] = (b["hit1"], b["hit3"]) if b else (None, None)
     m["bench_case_set"] = b["case_set"] if b else None
     r = {"interactive": memory_audit.interactive(sessions, v), "generated": today.isoformat(), "window": window,
          "metrics": m, "health": health(v), "bench": b,
-         "previous": previous(v, window), "coverage": coverage,
+         "previous": previous(v, window), "coverage": coverage, "bench_skipped": skipped,
          "agents": {agent: measure([s for s in sessions if s["agent"] == agent], v)
                     for agent in ("claude", "codex")}}
     if a.json:

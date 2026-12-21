@@ -16,16 +16,23 @@ class Heading(NamedTuple):
 
 
 def prose(lines):
-    """Yield non-fenced lines and their original zero-based indices."""
-    fence = ""
+    """Yield non-fenced lines and their original zero-based indices. A fence still open at the end means the fences
+    are broken (an answer clipped mid-block, a closing fence glued to text), and every heading after the break would
+    vanish, so then no line counts as code."""
+    fenced, fence = set(), ""
     for i, line in enumerate(lines):
         match = FENCE.match(line)
         if fence:
+            fenced.add(i)
             if match and match[1].startswith(fence) and not line[match.end():].strip():
                 fence = ""
         elif match:
             fence = match[1]
-        else:
+            fenced.add(i)
+    if fence:
+        fenced = set()
+    for i, line in enumerate(lines):
+        if i not in fenced:
             yield i, line
 
 
