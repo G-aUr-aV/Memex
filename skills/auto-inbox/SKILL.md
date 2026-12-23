@@ -3,7 +3,6 @@ name: auto-inbox
 description: Unattended inbox processing for scheduled runs — review every Memex inbox capture for material value, quick-ingest the clear keepers serially without asking, leave anything that needs the owner's judgment in inbox/ with a reason, then harvest a few waiting agent sessions. Use for scheduled or background runs, or when the owner says auto-inbox or wants the inbox digested unattended; when the owner is present, use /inbox.
 argument-hint: "[max-ingests, default 10] [--review-only]"
 allowed-tools: Bash(memex *)
-model: claude-sonnet-5-5
 effort: medium
 ---
 # /auto-inbox — review first, then ingest unattended
