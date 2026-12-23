@@ -4,6 +4,7 @@ domain: engineering
 status: action-items-open   # mitigated|action-items-open|closed
 summary: 
 aliases: []
+questions: []
 tags: []
 severity:    # SEV1|SEV2|SEV3
 date: 

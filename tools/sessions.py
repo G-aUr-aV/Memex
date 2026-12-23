@@ -29,7 +29,7 @@ except ImportError:
     zstd = None
 
 LEDGER = Path(".memex") / "sessions.jsonl"
-MAX_PROMPTS, MAX_COMMANDS, MAX_FILES, MAX_PROMPT_CHARS, MAX_ANSWER_CHARS, MAX_FINAL_CHARS = 20, 40, 60, 600, 900, 1500
+MAX_PROMPTS, MAX_COMMANDS, MAX_FILES, MAX_PROMPT_CHARS, MAX_ANSWER_CHARS, MAX_FINAL_CHARS = 100, 40, 60, 1500, 4000, 4000
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit", "write_file"}
 SHELL_TOOLS = {"Bash", "shell", "exec_command", "local_shell", "local_shell_call", "terminal", "container.exec"}
 WRAPPER = re.compile(r"^\s*<(system-reminder|command-name|command-message|command-args|local-command-stdout|"
@@ -218,6 +218,31 @@ def _objects(path: Path, strict=False):
             raise ValueError("invalid transcript record")
 
 
+def last_answer(path) -> str:
+    """The agent's latest words in the transcript of a running session, or ""."""
+    p = transcript_path(path)
+    if not p or not p.is_file() or p.is_symlink():
+        return ""
+    with p.open("rb") as stream:  # shortcut: only the last 400 KB, read more if long tool output hides the answer
+        stream.seek(max(0, p.stat().st_size - 400_000))
+        tail = stream.read().decode("utf-8", "ignore").split("\n")
+    for line in reversed(tail):
+        if '"assistant"' not in line:
+            continue  # most long records are tool results
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue  # the first one may be cut
+        if not isinstance(obj, dict) or obj.get("isSidechain"):
+            continue
+        said = obj.get("message") if obj.get("type") == "assistant" else obj.get("payload")  # Claude Code, Codex
+        if isinstance(said, dict) and said.get("role") == "assistant" and said.get("phase") != "commentary":
+            text = _text(said.get("content"))
+            if text.strip():
+                return text
+    return ""
+
+
 def _js_string(lit: str) -> str:
     """Decode a JavaScript string literal well enough for a digest."""
     if lit.startswith('"'):
@@ -260,7 +285,11 @@ def command_event(payload):
 
 def owner_text(text):
     """Codex also sends workspace instructions and skill bodies in the user role. Claude Code marks an
-    interrupted turn with a fixed text of its own."""
+    interrupted turn with a fixed text of its own, and wraps a typed /skill in tags."""
+    skill = SKILL.match(text)
+    if skill:
+        args = re.search(r"<command-args>(.*?)</command-args>", text, re.S)
+        return f"{skill[1].strip()} {args[1].strip() if args else ''}".strip()
     text = unwrap(text)
     if (text.startswith(("# AGENTS.md instructions", "<skill>", "<agent-message")) or WRAPPER.match(text)
             or INTERRUPTED.fullmatch(text)):
@@ -269,6 +298,7 @@ def owner_text(text):
 
 
 INTERRUPTED = re.compile(r"\[Request interrupted by user[^\]\n]*\]")
+SKILL = re.compile(r"\s*<command-message>.*?<command-name>\s*(/[^<]+)", re.S)  # built-ins such as /clear start with their name
 
 
 def from_owner(obj):
@@ -317,7 +347,7 @@ SKIP_CHOICE = re.compile(
 def decision_reminder(prompt):
     """A fixed reminder only. Never reproduce, persist or classify the prompt as a settled fact."""
     text = prompt.strip()
-    if (not text or len(text) > MAX_PROMPT_CHARS or not text[0].isalpha()
+    if (not text or len(text) > 600 or not text[0].isalpha()
             or any(c in text for c in "\n\r?<>[]{}`")
             or not DIRECT_CHOICE.search(text) or SKIP_CHOICE.search(text) or redact(text)[1]):
         return ""
@@ -458,8 +488,8 @@ def _digest(path) -> dict:
         if "git commit" in cmd:
             if short not in d["commits"]:
                 d["commits"].append(short)
-        elif len(d["commands"]) < MAX_COMMANDS:
-            d["commands"].append(short)
+        else:  # the latest ones: early commands explore, late ones fix and check
+            d["commands"] = [*d["commands"], short][-MAX_COMMANDS:]
 
     def code_mode(src):
         calls = len(JS_CALL.findall(src)) or 1
@@ -524,6 +554,10 @@ def _digest(path) -> dict:
             content = msg.get("content")
             if msg.get("role") == "user":
                 if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+                    result = obj.get("toolUseResult")
+                    chosen = result.get("answers") if isinstance(result, dict) else None  # the owner's answers to a question card
+                    if isinstance(chosen, dict):
+                        prompt("\n".join(f"{q} → {', '.join(map(str, a)) if isinstance(a, list) else a}" for q, a in chosen.items()))
                     continue
                 if from_owner(obj):
                     prompt(_text(content))
@@ -535,6 +569,10 @@ def _digest(path) -> dict:
                         answer(str(b.get("text", "")))
                     elif b.get("type") == "tool_use":
                         tool(b.get("name"), b.get("input") or {})
+        elif obj.get("type") == "attachment" and not obj.get("isSidechain"):  # a message typed while the agent was working
+            queued = obj.get("attachment")
+            if isinstance(queued, dict) and queued.get("type") == "queued_command" and from_owner(queued):
+                prompt(_text(queued.get("prompt")))
         elif obj.get("type") == "response_item" and isinstance(obj.get("payload"), dict):  # Codex
             known += 1
             pl = obj["payload"]

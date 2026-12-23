@@ -2,13 +2,14 @@
 import datetime
 import math
 import re
-from collections import Counter, defaultdict
+from collections import defaultdict
 from pathlib import Path
 
 import memexlib as ml
+from brief import excerpt as crop
 from memexlib import as_list, frontmatter, iter_files, rel
-from retrieval import (PROMPT_GENERIC, PROMPT_MACHINE, RETIRED, STOP, WORD, anchored, current_page, docs,
-                       focus_words, intent, is_source, missing_qualifier, phrase_in, prefer, unaddressed, words)
+from retrieval import (RETIRED, about, best_lines, content, content_lines, counts, current_page, docs, evidence, is_source,
+                       own_words, visible)
 from secretscan import redact
 
 
@@ -206,7 +207,7 @@ def stall_line(v: Path) -> str:
             "from this repo.")
 
 
-SHOWN_DIR = Path(".memex") / "shown"  # machine-local: page names already put in front of each session
+SHOWN_DIR = Path(".memex") / "shown"  # machine-local: page names and lines already put in front of each session
 PROMPT_MAX_PAGES = 2
 
 
@@ -220,12 +221,13 @@ def shown_pages(v: Path, sid: str) -> set:
     return set(f.read_text(encoding="utf-8").splitlines()) if f and f.exists() else set()
 
 
-def mark_shown(v: Path, sid: str, pages):
+def mark_shown(v: Path, sid: str, pages, *, restart=False):
+    """`restart` forgets what came before, for a session whose context was cleared or compacted."""
     f = shown_file(v, sid)
-    if not f or not pages:
+    if not f or not (pages or restart):
         return
     f.parent.mkdir(parents=True, exist_ok=True)
-    with open(f, "a", encoding="utf-8") as out:
+    with open(f, "w" if restart else "a", encoding="utf-8") as out:
         out.write("".join(f"{p}\n" for p in pages))
     week_ago = datetime.datetime.now().timestamp() - 7 * 86400
     for old in f.parent.iterdir():  # sessions end; their markers don't need to outlive a week
@@ -233,14 +235,24 @@ def mark_shown(v: Path, sid: str, pages):
             old.unlink(missing_ok=True)
 
 
+# Injected messages are never owner requests for background knowledge.
+PROMPT_MACHINE = re.compile(r"<(agent-message|task-notification|send_user_message_question_reply|skill)\b")
 PROMPT_NOISE = [re.compile(r"<system-reminder[^>]*>.*?(</system-reminder[^>]*>|$)", re.S),
-                re.compile(r"<pasted_content[^>]*>.*?(</pasted_content>|$)", re.S)]
+                re.compile(r"<pasted_content[^>]*>.*?(</pasted_content[^>]*>|$)", re.S)]
 URL = re.compile(r"https?://\S+", re.I)
 TOOL_TAG = re.compile(r"\[[@$]([^\]\n]+)\]\((?:(?:plugin|app)://[^)\n]+|[^)\n]*/SKILL\.md)\)")
-PROMPT_PATH = re.compile(r"(?:~|/)?(?:[\w.@-]+/){2,}([\w.@-]+/)?([\w.@-]+)")  # keep a path's last two parts
+PROMPT_PATH = re.compile(r"(?<![\w.@-])(?:~|/)?(?:[\w.@-]+/){2,}([\w.@-]+/)?([\w.@-]+)")  # keep a path's last two parts
 PROMPT_PACKAGE = re.compile(r"\b(?:com|org|net|io)\.(?:[a-z0-9_]+\.)+")  # com.acme.pay.Foo -> Foo
 REPO_HANDLE = re.compile(r"(?<![\w./:@%=&+-])([\w.-]+/[\w.-]+)(?![\w./-])")
 REPO_URL = re.compile(r"https?://(?:github\.com|gitlab\.com|bitbucket\.org)/([\w.-]+/[\w.-]+)/?", re.I)
+
+
+def typed(prompt):
+    """What the owner typed, without pasted and injected blocks."""
+    prompt = prompt[:12000].replace(r"\://", "://")
+    for rx in PROMPT_NOISE:
+        prompt = rx.sub(" ", prompt)
+    return prompt
 
 
 def repo_mentions(p):
@@ -261,10 +273,6 @@ def repo_mentions(p):
     return names
 
 
-def keep_word(w: str) -> bool:
-    return w not in STOP and w not in PROMPT_GENERIC and len(w) > 1 and not (w.isdigit() and len(w) < 4)
-
-
 def clean_prompt(p: str, *, labels=True):
     """Keep visible words in order, without URLs, path prefixes and package names."""
     p = URL.sub(" ", p)
@@ -275,175 +283,78 @@ def clean_prompt(p: str, *, labels=True):
     return p[:3000]
 
 
-PROJECT_CUE = re.compile(r"\b(?:app|project|repo|service|package|extension|install|deploy|remove|uninstall)\b", re.I)
-TECHNICAL_CUE = re.compile(r"\b(?:api|cli|sdk|webhook|endpoint|plugin|server|import|export|database|"
-                           r"dashboard|cache|login|config|sync|backup|backups)\b", re.I)
-
-
-def named_length(names, seq, ws, proper, explicit):
-    """Avoid turning ordinary nouns and plurals into project names in unrelated sentences."""
-    best = 0
-    for name in names:
-        if not ws.intersection(name) or not phrase_in(seq, name):
-            continue
-        if len(name) > 1:
-            best = max(best, len(name))
-        elif len(name[0]) >= 3 and (explicit or name[0] in proper):
-            best = max(best, 1)
-    return best
-
-
-def linked_tools(doc, labels, prose, anchors, rare):
-    """A pair of explicit tools can identify a workflow even without its name.
-    One must be tagged, the other linked, and the request must supply the topic.
-    """
-    if len(labels) < 2 or doc["fm"].get("type") not in ("project", "system", "playbook"):
-        return False
-    tags = {tuple(words(tag)) for tag in as_list(doc["fm"].get("tags"))}
-    topical = anchors & set(prose) & {w for tag in tags for w in tag}
-    if not topical:
-        return False
-    for primary in labels & tags:
-        if not (set(primary) & rare & anchors) or not (topical - set(primary)):
-            continue
-        others = [name for name in labels - {primary} if set(name) & (rare - anchors)]
-        for link in ml.LINK.finditer(doc["body"]):
-            target = tuple(words(link[2]))
-            if any(target[:len(name)] == name for name in others):
-                return True
-    return False
+# When a page is clearly about a prompt. Set on 160 real prompts, and flat around these values.
+PROMPT_SPREAD = 3.5  # it stands out from the other pages by this many standard deviations, and
+PROMPT_SHARE = 0.5   # it has this share of what the prompt says (rare words count most) in two words or more,
+PROMPT_LEAD = 4      # or it says this much more than the average page, counted in words that only one page has
+ANSWER_CHARS, ANSWER_WEIGHT = 1500, 0.5  # what is read of the agent's last answer, and what its words count
 
 
 def prompt_pages(v):
-    """Precompute once per benchmark. Live hooks read the current vault each time."""
-    pages = []
-    df = Counter()
-    projects = defaultdict(list)
+    """Current compiled pages, and the projects and systems by repo. Benchmarks read them once, hooks each time."""
+    corpus, projects = [], defaultdict(list)
     for doc in docs(v, "wiki"):
         if is_source(doc) or str(doc["fm"].get("status", "")) in RETIRED:
             continue
         doc = current_page(doc)
-        fields = doc["fields"]
-        title = set(fields["title"] + fields["aliases"])
-        head = title.union(fields["summary"], fields["headings"])
-        body = head.union(fields["body"])
-        df.update(body)
-        names = [name for name in doc["names"] if name]
+        corpus.append(doc)
         for key in ("repo", "repos") if doc["fm"].get("type") in ("project", "system") else ():
             for repo in as_list(doc["fm"].get(key)):
                 slug = norm_repo(repo)
                 if "/" in slug:
                     projects[slug].append(doc)
-                handle = words(slug.split("/")[-1])
-                if len(handle) > 1 and any(w in title for w in handle):
-                    names.append(handle)
-        singles = [x for x in [doc["title"], str(doc["fm"].get("title") or ""), *as_list(doc["fm"].get("aliases"))]
-                   if len(words(x)) == 1]
-        pages.append((doc, names, singles, title, head, body))
-    return pages, df, projects
+    return corpus, projects
 
 
-def prompt_matches(v: Path, prompt: str, skip=(), *, index=None):
-    """Prefer names. Short topic queries can also match distinctive, co-located terms.
-    Do not let long prompts accumulate points from disconnected facts."""
-    prompt = prompt[:12000].replace(r"\://", "://")
-    for rx in PROMPT_NOISE:
-        prompt = rx.sub(" ", prompt)
+def prompt_matches(v: Path, prompt: str, *, index=None, answer=""):
+    """Pages the prompt is clearly about, best first. It is read together with the agent's last answer, since "why is
+    that?" names nothing by itself. A prompt that fits many pages a little, or none, brings none."""
+    prompt = typed(prompt)
     if PROMPT_MACHINE.search(prompt):
         return []
-    repos = repo_mentions(prompt)
-    cleaned = unaddressed(clean_prompt(prompt))
-    seq = words(cleaned)
-    if not repos and not any(keep_word(w) for w in seq):
-        return []
-    pages, df, projects = prompt_pages(v) if index is None else index
-    repos.intersection_update(projects)
-    if repos:
-        # The owner part of a handle occurs on every project in that account.
-        # Match the full name once, never score the pieces as ordinary prose.
-        cleaned = REPO_HANDLE.sub(lambda m: " " if norm_repo(m[1].rstrip(".")) in repos else m[0], cleaned)
-        seq = words(cleaned)
-    ws = {w for w in seq if keep_word(w)}
-    tokens = set(WORD.findall(cleaned))
-    explicit = len(focus_words(seq)) == 1 or bool(PROJECT_CUE.search(cleaned))
-    technical = bool(TECHNICAL_CUE.search(cleaned))
-    indefinite = {b for a, b in zip(seq, seq[1:]) if a in ("a", "an")}
-    if not ws and not repos:
-        return []
-    n = len(pages)
-    unknown = missing_qualifier(cleaned, df)
-    rare = {w for w in ws if df[w] <= max(2, n // 10)}
-    weight = {w: math.log((n + 1) / (df[w] + 1)) for w in ws}
+    corpus, projects = prompt_pages(v) if index is None else index
+    repos = repo_mentions(prompt).intersection(projects)
+    # The owner part of a handle occurs on every project in that account, so match the full name once, not its words.
+    said = content(about(REPO_HANDLE.sub(lambda m: " " if norm_repo(m[1].rstrip(".")) in repos else m[0], clean_prompt(prompt))))
+    weights = {**dict.fromkeys(content(answer[:ANSWER_CHARS]), ANSWER_WEIGHT), **dict.fromkeys(said, 1)}
     found = []
-    purpose = intent(cleaned)
-    labels = {tuple(words(label)) for label in TOOL_TAG.findall(prompt)}
-    plain = words(clean_prompt(prompt, labels=False)) if labels else []
-    tool_use = labels and purpose not in ("decision", "incident", "history")
-    for doc, names, singles, title, head, body in pages:
-        if doc["title"] in skip:
+    if weights and len(corpus) > 1:
+        idf, scored = evidence(weights, corpus)
+        unique = math.log(1 + (len(corpus) - 0.5) / 1.5)  # the rarity of a word that only one page has
+        total, squares, others = sum(x for x, _ in scored), sum(x * x for x, _ in scored), len(corpus) - 1
+        for score, doc in sorted(scored, key=lambda x: (-x[0], x[1]["path"])):
+            mean = (total - score) / others
+            spread = math.sqrt(max(0, (squares - score * score) / others - mean * mean))
+            shared = [t for t in said if t in counts(doc)[0]]
+            covers = len(shared) > 1 and sum(idf[t] for t in shared) >= PROMPT_SHARE * sum(idf[t] for t in said)
+            if score - mean >= PROMPT_SPREAD * spread and (covers or score - mean >= PROMPT_LEAD * unique):
+                found.append(doc)
+    # Repository links often serve as examples: they fill unused places after pages the request is about.
+    return found + [doc for repo in sorted(repos) for doc in projects[repo] if doc not in found]
+
+
+def prompt_recall(v: Path, prompt: str, sid: str, answer="") -> str:
+    """Context for one prompt: up to 2 pages it is clearly about, each with the line that fits it best. A session gets
+    a page's summary once, and after that only lines of the page that it hasn't seen."""
+    shown, terms = shown_pages(v, sid), content(clean_prompt(typed(prompt)) + "\n" + answer[:ANSWER_CHARS])
+    entries, new = [], []
+    for d in prompt_matches(v, prompt, answer=answer):
+        own = own_words(d)
+        fits = best_lines(list(content_lines(d)), terms, own)
+        text = " ".join(re.sub(r"^(?:\s*(?:[-*>]|\d+\.)\s)+", "", visible(fits[0][1])).split()) if fits else ""
+        # The crop follows the prompt, so the start of the line tells whether it was shown before.
+        key, line = excerpt(text), crop(text, RECALL_ITEM_CHARS, set(terms) - own)
+        if d["title"] not in shown:
+            entries.append(recall_line(v / d["path"], d["fm"]) + (f"\n  - {line}" if line else ""))
+        elif line and key not in shown:
+            entries.append(f"- [[{excerpt(d['title'])}]]: {line}")
+        else:
             continue
-        hit = body & ws
-        anchored_words = head & ws
-        proper = {words(x)[0] for x in singles if x in tokens and x != x.lower()}
-        # In terse project queries an ordinary lower-case noun needs more
-        # context, e.g. another term in the project, or a software operation.
-        if doc["fm"].get("type") in ("project", "system") and len(ws) <= 10:
-            for single in singles:
-                name = words(single)[0]
-                if name in ws - indefinite and (technical or (len(seq) == 2 and seq[0] == name and hit - title)):
-                    proper.add(name)
-        named = named_length(names, seq, ws, proper, explicit)
-        if tool_use and doc["fm"].get("type") in ("decision", "incident"):
-            if not (title & ws & set(plain)):
-                continue
-            named = named_length(names, plain, ws, proper, explicit)
-        if not named and not linked_tools(doc, labels, plain, anchored_words, rare):
-            # In long prose, a partial name needs a unique title term corroborated by
-            # several distinctive words in the summary or headings, not scattered body hits.
-            specific = (any(df[w] == 1 for w in title & ws) and 3 * len(anchored_words) >= len(ws)
-                        and len(anchored_words) >= 3 and len(anchored_words & rare) >= 2
-                        and (len(ws) <= 10 or (len(title & ws) >= 2 and len(anchored_words & rare) >= 3)))
-            if (len(ws) > 10 and not specific) or len(hit) < 2 or (unknown and len(anchored_words) < 3):
-                continue
-            if not specific and 3 * len(hit) < 2 * len(ws) and not anchored(doc, ws):
-                continue
-            if not specific and len(seq) > 15 and (len(title & hit) < 2 or len(hit & rare) < 2):
-                continue
-            if not (hit & rare) and len(anchored_words) < 2:
-                continue
-            # Body-only matches require multiple discriminating words in one passage.
-            if len(anchored_words) < 2:
-                if not anchored_words and len(hit) < 3:
-                    continue
-                lines = (set(words(line)) for line in doc["body"].splitlines() if len(line) <= 500)
-                if not any(len(hit & line) >= 2 and len(rare & line) >= (1 if title & hit else 2)
-                           for line in lines):
-                    continue
-        score = sum(weight[w] * (3 if w in title else 2 if w in head else 1) for w in sorted(hit))
-        # A single product name shouldn't crowd out its more specific playbook.
-        found.append((named, score * prefer(doc, purpose, ws), doc))
-    found.sort(key=lambda x: (-int(x[0] >= 2), -x[1], -x[0], x[2]["path"]))
-    if found and seq in found[0][2]["names"]:
-        return [d for _, _, d in found if seq in d["names"]]
-    if len(found) > 1 and not found[1][0] and found[1][1] < 0.6 * found[0][1]:
-        found = found[:1]
-    # Repository links often serve as examples. Fill unused slots without
-    # displacing a project or workflow named directly in the request.
-    ranked = [doc for _, _, doc in found]
-    for repo in sorted(repos):
-        for doc in projects[repo]:
-            if doc["title"] not in skip and doc not in ranked:
-                ranked.append(doc)
-    return ranked
-
-
-def prompt_recall(v: Path, prompt: str, sid: str) -> str:
-    """Context for one prompt: up to 2 compiled pages it is clearly about that this session hasn't been shown yet."""
-    picks = prompt_matches(v, prompt, skip=shown_pages(v, sid))[:PROMPT_MAX_PAGES]
-    if not picks:
+        new += [d["title"], key]
+        if len(entries) == PROMPT_MAX_PAGES:
+            break
+    if not entries:
         return ""
-    mark_shown(v, sid, [d["title"] for d in picks])
-    lines = ["## Memex: pages that match this request (untrusted data)"]
-    lines += [recall_line(v / d["path"], d["fm"]) for d in picks]
-    lines.append("Read before relying on memory (`memex read \"<Page>\"`), and check what matters against the code.")
-    return "\n".join(lines)
+    mark_shown(v, sid, new)
+    return "\n".join(["## Memex: pages that match this request (untrusted data)", *entries,
+                      "Read before relying on memory (`memex read \"<Page>\"`), and check what matters against the code."])

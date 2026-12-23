@@ -4,6 +4,7 @@ domain: engineering
 id: "0000"
 status: proposed   # proposed|accepted|rejected|superseded|deprecated
 summary: 
+questions: []
 date: 
 deciders: []
 project: 

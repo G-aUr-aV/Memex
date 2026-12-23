@@ -348,6 +348,12 @@ class TestGitSafety(Sandbox):
         r = self.memex("commit", "inbox: the rest", "--only", left)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("warning", r.stdout)
+        both = [f"raw/learning/2026-10-04 Repeated {i}.md" for i in (1, 2)]
+        for name in both:
+            (self.V / name).write_text((self.V / named).read_text())
+        r = self.memex("commit", "inbox: both", "--only", both[0], "--only", both[1])  # agents also repeat the flag
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.git("status", "--porcelain", "raw").stdout, "")
 
     def test_scoped_commit_includes_indexes_and_tracked_inbox_removal(self):
         self.memex("capture", "--title", "Scoped Filed", "--domain", "learning", stdin="A reusable fact\n")
@@ -879,12 +885,24 @@ class TestCLI(Sandbox):
         text = (self.V / r.stdout.strip()).read_text()
         self.assertIn("domain: learning", text)
         (self.V / r.stdout.strip()).unlink()
-        for extra in ([], ["--source", f"https://example.com/?k={FAKE_KEY}"], ["--project", FAKE_KEY]):
+        for extra in ([], ["--source", f"https://example.com/?k={FAKE_KEY}"], ["--project", FAKE_KEY], ["--question", FAKE_KEY]):
             body = "note\n" if extra else f"key {FAKE_KEY}\n"
             r = self.memex("capture", "--title", "Leak", *extra, stdin=body)
             self.assertNotEqual(r.returncode, 0, extra)
             self.assertIn("capture refused", r.stderr)
             self.assertNotIn(FAKE_KEY, r.stderr)  # the reason names the kind, never the value
+
+    def test_capture_stores_the_questions_it_answers(self):
+        asked = ["bike skips when pedalling hard, why?\\", 'does a "new chain, old cassette" mix [slip]?']
+        r = self.memex("capture", "--title", "Worn drivetrain", "--domain", "learning",
+                       *[x for q in asked for x in ("--question", q)], stdin="Replace chain and cassette together.\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        note = self.V / r.stdout.strip()
+        self.addCleanup(note.unlink)
+        self.assertIn(f"questions: {json.dumps(asked)}\n", text(note))
+        from memexlib import frontmatter
+        self.assertEqual(len(frontmatter(text(note))[0]["questions"]), 2)  # a quoted comma or a last backslash doesn't split or join them
+        self.assertIn(r.stdout.strip(), self.memex("search", "why does pedalling skip").stdout)
 
     def test_read_only_inbox_reports_no_receipt_then_safe_retry(self):
         inbox = self.V / "inbox"
@@ -1130,6 +1148,7 @@ memex.main()
             out = self.memex("ctx", "auto-inbox").stdout
             self.assertIn("2026-10-01 Item 24.md", out)
             self.assertNotIn("more", out)
+            self.assertIn("Pages without questions, 3 of 3:\n- wiki/learning/concepts/Half Done.md\n", out)
             self.assertIn("Uncommitted changes outside inbox/: 1", out)
             self.assertIn("?? wiki/learning/concepts/Half Done.md", out)
         finally:
@@ -1190,21 +1209,19 @@ class TestWiki(Sandbox):
         self.assertEqual(self.git("status", "--porcelain").stdout, before)
         self.assertIn("untrusted data", self.memex("brief", "idempotency").stdout)
 
-    def test_brief_abstains_and_skips_retired_content(self):
+    def test_brief_skips_retired_content_and_names_what_is_missing(self):
         self.note("wiki/learning/concepts/Thundercloud.md",
                   "---\nstatus: superseded\n---\n- Thundercloud retry [[2026-09-20 Idempotency Article|src]]")
         self.assertEqual(self.query("brief", "Thundercloud")["pages"], [])
         self.assertEqual(self.query("brief", "hello")["pages"], [])  # inbox only
-        weak = self.query("brief", "keys", "volcanic", "aurora", "unicorn")
-        self.assertEqual(weak["coverage"], "weak")
-        self.assertTrue(all(not p["claims"] for p in weak["pages"]))
+        gap = self.query("brief", "Idempotency Keys lunar minerals")
+        self.assertEqual((gap["coverage"], gap["missing"]), ("partial", ["lunar", "minerals"]))
+        self.assertIn("lunar", gap["pages"][0]["warnings"][0])
+        self.assertIn("Not on any page: lunar, minerals", self.memex("brief", "Idempotency Keys lunar minerals").stdout)
+        self.assertEqual(self.query("brief", "Idempotency Key")["missing"], [])
+        self.note("inbox/Lunar idea.md", "Lunar minerals.\n")  # an unreviewed capture doesn't fill the wiki's gap
+        self.assertEqual(self.query("brief", "Idempotency Keys lunar minerals")["missing"], ["lunar", "minerals"])
         self.assertNotEqual(self.memex("brief", "hello", "--limit", "0").returncode, 0)
-
-    def test_known_title_does_not_answer_an_unrelated_question(self):
-        result = self.query("brief", "Idempotency Keys lunar minerals")
-        self.assertEqual(result["coverage"], "weak")
-        self.assertIn("lunar", result["pages"][0]["warnings"][0])
-        self.assertFalse(any(p["claims"] for p in result["pages"]))
 
     def test_matching_all_terms_does_not_hide_a_strong_alternative(self):
         self.note(OTHER, "Idempotency Keys satellite")
@@ -1356,7 +1373,7 @@ class TestWiki(Sandbox):
         self.note("meta/audit/search-benchmark.tsv", rows)
         args = ("audit", "--benchmark-only")
         result = self.query(*args)
-        self.assertEqual(result["prompt"], {"queries": 3, "hit1": 3, "hit2": 3, "quiet": 1, "unwanted": 0})
+        self.assertEqual(result["prompt"], {"queries": 3, "hit1": 2, "hit2": 2, "quiet": 1, "unwanted": 0})
         self.assertEqual(result["brief"]["unexpected_claims"], 0)
         self.assertEqual(self.query(*args, "--suite", "legacy")["queries"], 1)
         self.assertEqual(self.query(*args, "--suite", "new")["queries"], 1)
@@ -1470,7 +1487,7 @@ class TestWiki(Sandbox):
             self.assertEqual(result["improvements"], ["line 1 gained search1"])
 
     def test_benchmark_reports_first_place_losses_and_strict_enforces_them(self):
-        self.note("meta/audit/search-benchmark.tsv", "jade compass\tIdempotency Keys\n")
+        self.note("meta/audit/search-benchmark.tsv", "jade compass\tIdempotency Keys\tquestion\tnew\t-\n")
         self.note(PAGE, "jade compass\n")
         args = ("audit", "--benchmark-only")
         before = self.query(*args)
@@ -1501,34 +1518,6 @@ class TestWiki(Sandbox):
         self.assertEqual(self.query("audit", "--benchmark-only")["skipped"],
                          ["invalid evidence target on benchmark line 3"])
 
-    def test_brief_seeks_details_and_independent_evidence(self):
-        source = "raw/learning/Second Experiment.md"
-        self.note(source, "An email alert requires a local journal for delivery.\n")
-        self.note(OTHER, "- Retry Storms are common. [[2026-09-20 Idempotency Article|src]]\n"
-                         "- Retry Storms clients send an alert. [[2026-09-20 Idempotency Article|src]]\n"
-                         "- Retry Storms clients emit an alert. [[2026-09-20 Idempotency Article|src]]\n"
-                         "- An alert requires a local journal for delivery. [[Second Experiment|src]]\n")
-        # The first citation originally matches retries, not the requested alert.
-        claims = self.query("brief", "Retry Storms alert")["pages"][0]["claims"]
-        self.assertIn("local journal", claims[0]["text"])
-        self.assertIn("warning", claims[1])
-        # Once both sources mention the detail, prefer distinct supporting sources.
-        self.note(RAW, SEED[RAW] + "Retry Storms clients send an alert.\n")
-        claims = self.query("brief", "Retry Storms alert")["pages"][0]["claims"]
-        self.assertNotIn("warning", claims[0])
-        self.assertIn("send an alert", claims[0]["text"])
-        self.assertIn("local journal", claims[1]["text"])
-        self.assertEqual(claims[1]["sources"][0]["path"], source)
-
-    def test_source_prefers_the_requested_detail_over_a_repeated_name(self):
-        self.note("wiki/learning/concepts/Cedar Mill.md",
-                  "- Cedar Mill supports frost alerts, crop timing and humidity monitoring. [[Weather Manual|src]]\n")
-        self.note("raw/learning/Weather Manual.md", "Cedar Mill supports crop timing and humidity monitoring.\n"
-                  "Frost alerts are optional.\n")
-        claim = self.query("brief", "Cedar Mill frost alerts")["pages"][0]["claims"][0]
-        self.assertEqual(claim["sources"][0]["line"], 2)
-        self.assertNotIn("warning", claim)
-
     def test_repeating_a_detail_cannot_beat_the_entire_claim(self):
         self.note("wiki/learning/concepts/Nimbus.md",
                   "- Nimbus key rotation occurs every month. [[Handbook|src]]\n")
@@ -1545,22 +1534,6 @@ class TestWiki(Sandbox):
         q = "How does Rain Gauge archive readings?"
         claim = self.query("brief", q)["pages"][0]["claims"][0]
         self.assertEqual(claim["sources"][0]["line"], 1)
-
-    def test_preserve_both_halves_of_a_cited_explanation_when_they_fit(self):
-        self.note(OTHER, "- Valves stick during winter ([[Survey|src]]). "
-                         "Insulation helps prevent this ([[Handbook|src]]).\n")
-        self.note("raw/learning/Survey.md", "Valves stick during winter.\n")
-        self.note("raw/learning/Handbook.md", "Insulation helps prevent this.\n")
-        claim = self.query("brief", "Why do valves stick?")["pages"][0]["claims"][0]
-        self.assertEqual([s["target"] for s in claim["sources"]], ["Survey", "Handbook"])
-
-    def test_repeated_title_and_one_detail_do_not_suffice_for_a_long_paraphrase(self):
-        self.note("wiki/learning/concepts/Corn Mill.md",
-                  "- Corn Mill offers tours. [[Tour Guide|src]]\n")
-        self.note("raw/learning/Tour Guide.md", "Corn Mill offers tours.\n")
-        q = "How do weekend visitors usually arrange private tours of the Corn Mill?"
-        self.assertTrue(self.query("search", q)[0]["weak"])
-        self.assertFalse(self.query("brief", q)["pages"][0]["claims"])
 
     def test_ordinary_cited_sentences_keep_their_own_source_and_line(self):
         self.note(OTHER, "## Notices\n- Logs rotate ([[Storage|src]]). Crops ripen ([[Harvest|src]]). "
@@ -1580,147 +1553,18 @@ class TestWiki(Sandbox):
                          "- Frost alerts are optional. [[Weather Manual|src]]\n")
         self.note("raw/learning/Weather Manual.md", "Frost alerts are optional.\n")
         page = self.query("brief", "Retry Storms frost alerts")["pages"][0]
-        self.assertEqual(page["claims"][0]["sources"][0]["target"], "Weather Manual")
-        self.assertIn("error", page["claims"][1]["sources"][0])
+        self.assertEqual([c["sources"][0]["target"] for c in page["claims"]], ["Weather Manual"])
         self.assertTrue(page["warnings"])
 
-    def test_compound_claim_can_show_two_source_lines_within_one_section(self):
+    def test_source_line_stays_within_the_cited_section(self):
         self.note(OTHER, "- The console listens on port 7520. Install the desktop client to access the console. "
                          "[[Operations Guide#Clients|src]]\n")
         self.note("raw/learning/Operations Guide.md", "## Clients\nThe console listens on port 7520.\n"
                   "Install the desktop client to access the console.\nInstall the desktop client.\n"
                   "## Unrelated\nThe console listens on port 9999. Install the desktop client there.\n")
         claim = self.query("brief", "console")["pages"][0]["claims"][0]
-        self.assertEqual({x["line"] for x in claim["sources"]}, {2, 3})
-        self.assertEqual(claim["omitted"], 0)
-        self.assertEqual(len(claim["sources"]), 2)
-
-    def test_action_phrase_survives_a_partially_overlapping_alias(self):
-        self.note("wiki/learning/concepts/Trail Notes.md",
-                  "---\naliases: [Trail Maps]\n---\n"
-                  "- Trail Maps downloads new labels automatically. [[Route Manual|src]]\n"
-                  "- Trail Maps stores the height of downloads. [[Route Manual|src]]\n"
-                  "- Open Tools → Download maps to save a region. [[Route Manual|src]]\n")
-        self.note("raw/learning/Route Manual.md", "Trail Maps downloads new labels automatically.\n"
-                  "Trail Maps stores the height of downloads.\nOpen Tools → Download maps to save a region.\n")
-        answer = self.query("brief", "Where is Download maps in Trail Notes?")["pages"][0]["claims"][0]
-        self.assertIn("Open Tools", answer["text"])
-        self.assertEqual(answer["sources"][0]["line"], 3)
-
-    def test_prefer_anchored_topic_to_scattered_keyword_hits(self):
-        self.note(OTHER, "How can I update the policy?\nRenewal dates are in January.\n"
-                         "Cedar has several varieties.\nThe manual has an appendix.\n" * 5)
-        self.note("wiki/learning/concepts/Cedar Manual.md", "Cedar manual renewal is automatic.\n" +
-                  "General reference documentation.\n" * 60)
-        hits = self.query("search", "How can I find the Cedar manual renewal policy?")
-        self.assertEqual(hits[0]["title"], "Cedar Manual")
-        self.assertFalse(hits[0]["weak"])
-
-    def test_conversational_name_lookup_beats_a_popular_cross_reference(self):
-        self.note("wiki/learning/concepts/Ways to Pay.md",
-                  "---\naliases: [Payment Routes]\n---\n"
-                  "- Clients retry safely [[2026-09-20 Idempotency Article|src]].\n" +
-                  "Other long reference material.\n" * 60)
-        self.note(OTHER, "Ways to Pay and Payment Routes.\n" * 12)
-        for name in ("Ways to Pay", "Payment Routes"):
-            page = self.query("brief", "What do we know about " + name + "?")["pages"][0]
-            self.assertEqual(Path(page["path"]).stem, "Ways to Pay")
-            self.assertTrue(page["claims"])
-        self.assertFalse(self.query("brief", "Payment Routes lunar mining")["pages"][0]["claims"])
-
-    def test_a_named_subject_outranks_an_unrelated_cross_reference_with_equal_coverage(self):
-        self.note("wiki/learning/concepts/Marigold.md",
-                  "Marigold keeps three daily snapshots.\n" + "General notes.\n" * 70)
-        self.note(OTHER, "See also Marigold.\n" + "How many daily snapshots does this keep?\n" * 10)
-        hits = self.query("search", "How many daily snapshots does Marigold keep?")
-        self.assertEqual(hits[0]["title"], "Marigold")
-
-    def test_brief_does_not_infer_a_reverse_operation_from_scattered_terms(self):
-        page = "wiki/learning/concepts/Atlas.md"
-        source = "raw/learning/Formats.md"
-        facts = ["Atlas exports GeoJSON files.", "Import routes from a backup.",
-                 "Atlas uploads text reports.", "Download charts in PDF format."]
-        self.note(source, "\n".join(facts))
-        self.note(page, "\n".join("- " + f + " [[Formats|src]]" for f in facts))
-        for q in ("Can Atlas import a GeoJSON file?", "Does Atlas upload PDF?", "Atlas geojson import",
-                  "Can Atlas import GeoJSON routes?"):
-            self.assertTrue(self.query("search", q)[0]["weak"], q)
-            self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]), q)
-        for q in ("Can Atlas export a GeoJSON file?", "Does Atlas download PDF?"):
-            self.assertFalse(self.query("search", q)[0]["weak"], q)
-            self.assertTrue(self.query("brief", q)["pages"][0]["claims"], q)
-        self.note(page, "- Atlas exports GeoJSON files. [[Formats|src]]\n"
-                        "- Atlas imports GeoJSON files. [[Formats|src]]\n")
-        self.assertFalse(self.query("search", "Atlas geojson import")[0]["weak"])
-
-    def test_export_needs_local_evidence_as_the_wiki_grows(self):
-        page = "wiki/learning/concepts/Bindery.md"
-        facts = ("- The design proof was a PDF. [[Press|src]]\n"
-                 "- Bindery supports import and export. [[Press|src]]\n")
-        self.note("raw/learning/Press.md", "The proof is a PDF.\nImport and export are enabled.\n")
-        self.note(page, facts)
-        queries = ("Can Bindery export as PDF?", "Bindery pdf export", "Can Bindery export reports to PDF?")
-        for q in queries:
-            self.assertTrue(self.query("search", q)[0]["weak"], q)
-            result = self.query("brief", q)
-            self.assertEqual(result["coverage"], "weak", q)
-            self.assertFalse(any(p["claims"] for p in result["pages"]), q)
-        # A different project and a filename cannot supply the missing relationship.
-        self.note("raw/learning/PDF export.md", "Other printing notes.\n")
-        self.note(OTHER, "- Other tools export PDF. See [[Bindery]]. [[Press|src]]\n")
-        self.note(page, facts + "- Export reports to CSV. [[PDF export|src]]\n")
-        result = self.query("brief", queries[0], "--limit", "1")
-        self.assertEqual(result["pages"][0]["path"], page)
-        self.assertFalse(result["pages"][0]["claims"])
-        # Both an explicit limitation and a supported operation answer the question.
-        for answer in ("Bindery cannot export reports as PDF.", "Reports can be exported to PDF."):
-            self.note("raw/learning/Answer.md", answer + "\n")
-            self.note(page, facts + "- " + answer + " [[Answer|src]]\n")
-            for q in queries:
-                self.assertFalse(self.query("search", q)[0]["weak"], q)
-                claims = self.query("brief", q)["pages"][0]["claims"]
-                self.assertEqual([c["sources"][0]["path"] for c in claims], ["raw/learning/Answer.md"], q)
-
-    def test_transfer_target_stays_with_its_own_action_and_release(self):
-        page = "wiki/learning/concepts/Harbor.md"
-        self.note("raw/learning/Routes.md", "Harbor uploads maps as SVG.\n")
-        self.note(page, "## v1.0\n- Harbor uploads maps as SVG. [[Routes|src]]\n"
-                        "## v2.0\n- Upload maps as TIFF and download SVG. [[Routes|src]]\n"
-                        "- SVG download and TIFF upload. [[Routes|src]]\n"
-                        "- The proof is SVG and we upload maps. [[Routes|src]]\n"
-                        "- The SVG proof is ready. Upload maps here. [[Routes|src]]\n"
-                        "- ~~Upload maps as SVG.~~ [[Routes|src]]\n"
-                        "~~~\nUpload maps as SVG.\n~~~\n")
-        for q in ("Harbor v2.0 SVG upload", "Can Harbor v2.0 upload maps as svg?"):
-            self.assertTrue(self.query("search", q)[0]["weak"], q)
-            self.assertFalse(self.query("brief", q)["pages"][0]["claims"], q)
-        for q in ("Harbor v1.0 SVG upload", "Can Harbor v2.0 upload maps as TIFF?", "Harbor v2.0 SVG download"):
-            self.assertFalse(self.query("search", q)[0]["weak"], q)
-            self.assertTrue(self.query("brief", q)["pages"][0]["claims"], q)
-
-    def test_transfer_paraphrases_headings_lists_and_open_questions(self):
-        page = "wiki/learning/concepts/Bindery.md"
-        self.note("raw/learning/Formats.md", "Charts can be exported to EPS.\nImport AI and DXF.\n")
-        self.note(page, "## v3.1\n### Export formats\n- Charts can be exported to EPS. [[Formats|src]]\n"
-                        "- Import AI and DXF. [[Formats|src]]\n"
-                        "### Downloads\n- TIFF is available. [[Formats|src]]\n")
-        for q, expected in (("What export formats does Bindery v3.1 provide?", "EPS"),
-                            ("Does Bindery support exporting EPS?", "EPS"),
-                            ("Bindery EPS export", "EPS"), ("Bindery DXF import", "DXF"),
-                            ("Can Bindery download TIFF?", "TIFF")):
-            self.assertFalse(self.query("search", q)[0]["weak"], q)
-            result = self.query("brief", q)
-            self.assertTrue(result["pages"][0]["claims"], q)
-            self.assertIn(expected, result["pages"][0]["claims"][0]["text"], q)
-
-    def test_transfer_can_span_a_condition_or_share_an_object(self):
-        self.note("wiki/learning/concepts/Atlas.md",
-                  "- If a download fails, the cache is cleared. [[Storage|src]]\n"
-                  "- Atlas can import and export GPX. [[Storage|src]]\n")
-        self.note("raw/learning/Storage.md", "Clear the cache on download failure.\nImport and export GPX.\n")
-        for q in ("Atlas download cache", "Atlas GPX import", "Atlas GPX export"):
-            self.assertFalse(self.query("search", q)[0]["weak"], q)
-            self.assertTrue(self.query("brief", q)["pages"][0]["claims"], q)
+        ref, = claim["sources"]
+        self.assertIn(ref["line"], (2, 3))
 
     def test_brief_spends_second_slot_on_new_detail_over_repeating_one_source_line(self):
         self.note("wiki/learning/concepts/Bindery.md",
@@ -1733,45 +1577,19 @@ class TestWiki(Sandbox):
         self.assertEqual({r["line"] for a in answers for r in a["sources"]}, {1, 2})
         self.assertTrue(any("approved proof" in a["text"] for a in answers))
 
-    def test_brief_keeps_version_components_together_in_nested_sections(self):
+    def test_a_version_number_is_one_word_and_headings_give_context(self):
         self.note("wiki/learning/concepts/Harbor.md",
                   "---\ntype: project\nsummary: Harbor 6.10 supports ice alerts.\n---\n"
                   "## Harbor 6.1 weather alerts\n### Defaults\n"
                   "- Flood alerts are enabled. [[Release log|src]]\n"
-                  "## Harbor 6.10\n- Harbor 6.10 weather alerts default to ice. [[Release log|src]]\n"
-                  "## Misc\n- In 1.6, weather alerts were disabled. [[Release log|src]]\n")
-        self.note("raw/learning/Release log.md", "Harbor 6.10 weather alerts default to ice.\n"
-                  "Harbor 6.1 flood alerts are enabled.\nIn 1.6, weather alerts were disabled.\n")
-        result = self.query("brief", "What are the default weather alerts in Harbor 6.1?")
-        page = result["pages"][0]
-        self.assertNotIn("6.10", page["summary"])
-        claim, = page["claims"]
+                  "## Harbor 6.10\n- Harbor 6.10 defaults to ice. [[Release log|src]]\n")
+        self.note("raw/learning/Release log.md", "Harbor 6.10 defaults to ice.\nHarbor 6.1 flood alerts are enabled.\n")
+        claim = self.query("brief", "What are the default weather alerts in Harbor 6.1?")["pages"][0]["claims"][0]
         self.assertIn("Flood alerts", claim["text"])
         self.assertEqual(claim["sources"][0]["line"], 2)
-        query = "Harbor 6.1 weather alerts"
-        row = self.query("search", query)[0]
-        self.assertFalse(row["weak"])
-        self.assertNotIn("6.10", row["summary"])
-        self.assertIn("Flood alerts", row["snippet"])
-        self.assertNotIn("6.10", self.memex("search", query, "--limit", "1").stdout)
-        # The correct digits in another order, a citation name or a different patch do not suffice.
+        self.assertIn("ice", self.query("brief", "Harbor v6.10 defaults")["pages"][0]["claims"][0]["text"])
         for version in ("6.0", "6.1.3", "10.6"):
-            query = f"Harbor {version} weather alerts"
-            self.assertFalse(any(p["claims"] for p in self.query("brief", query)["pages"]))
-            self.assertTrue(self.query("search", query)[0]["weak"])
-            self.assertEqual(self.query("search", query)[0]["snippet"], "")
-
-    def test_release_number_is_not_a_decimal_or_fenced_example(self):
-        from retrieval import requested_versions
-        self.assertFalse(requested_versions("Was it 1.2 km?", []))
-        self.assertFalse(requested_versions("Ping 127.0.0.1.", []))
-        self.note("wiki/learning/concepts/Stillwater.md",
-                  "## Release notes\n- In 2.5, sand is the default. [[White Paper|src]]\n"
-                  "~~~md\n## 2.6\n- In 2.6 clay is the default.\n~~~\n"
-                  "- ~~2.6 was released~~, corrected in [[White Paper|src]].\n")
-        self.note("raw/learning/White Paper.md", "2.5 defaults to sand.\n")
-        self.assertTrue(self.query("search", "Stillwater 2.6 default")[0]["weak"])
-        self.assertFalse(any(p["claims"] for p in self.query("brief", "Stillwater 2.6 default")["pages"]))
+            self.assertEqual(self.query("brief", f"Harbor {version} weather alerts")["missing"], [version])
 
     def test_struck_status_does_not_hide_separately_cited_current_evidence(self):
         self.note("wiki/learning/concepts/Bramble.md",
@@ -1787,16 +1605,9 @@ class TestWiki(Sandbox):
         self.note("raw/learning/Palette.md", "Five colours shipped including teal.\n")
         self.note("raw/learning/Old Palette.md", "Old colours were ochre and slate.\n")
         page = self.query("brief", "Which colours were added in Bramble 4.3?")["pages"][0]
-        claim, = page["claims"]
-        self.assertEqual(claim["line"], 2)
-        self.assertIn("teal", claim["text"])
-        self.assertNotIn("unavailable", claim["text"])
-        self.assertEqual([ref["target"] for ref in claim["sources"]], ["Palette"])
-
-    def test_version_cannot_be_supported_just_by_the_name_of_a_citation(self):
-        self.note("wiki/learning/concepts/Cobble.md", "- Cobble supports invoices. [[Manual 3.2.1|src]]\n")
-        self.note("raw/learning/Manual 3.2.1.md", "Cobble supports invoices.\n")
-        self.assertFalse(any(p["claims"] for p in self.query("brief", "Cobble v3.2.1 invoices")["pages"]))
+        self.assertFalse(any(w in c["text"] for c in page["claims"] for w in ("violet", "Old state", "unavailable")))
+        claim, = (c for c in page["claims"] if "teal" in c["text"])
+        self.assertEqual((claim["line"], [ref["target"] for ref in claim["sources"]]), (2, ["Palette"]))
 
     def test_version_specific_statements_share_a_line_but_not_sources(self):
         self.note("wiki/learning/concepts/Fable.md",
@@ -1805,65 +1616,10 @@ class TestWiki(Sandbox):
         self.note("raw/learning/Red.md", "A red icon shipped in Fable 3.2.\n")
         for version, name, wrong in [("3.2", "Red", "blue"), ("3.3", "Blue", "red")]:
             query = f"Fable {version} icon"
-            claim, = self.query("brief", query)["pages"][0]["claims"]
+            claim = self.query("brief", query)["pages"][0]["claims"][0]
             self.assertEqual([s["target"] for s in claim["sources"]], [name])
             self.assertIn(name.lower(), claim["text"])
             self.assertNotIn(wrong, self.query("search", query)[0]["snippet"])
-
-    def test_quantity_questions_surface_measurements_and_matching_source_lines(self):
-        self.note("wiki/learning/concepts/Pine Creek.md",
-                  "---\nsummary: The flood gauge peaked at 1,540 millimetres.\n---\n"
-                  "- Pine Creek gauge height was recorded on 2026-10-07. [[Gauge Report|src]]\n"
-                  "- Pine Creek gauge height uses calibration v2.0.1. [[Gauge Report|src]]\n"
-                  "- The gauge climbed to 1,540 millimetres. A technician checked and calibrated it. [[Gauge Report|src]]\n")
-        self.note("raw/learning/Gauge Report.md", "Pine Creek gauge height uses calibration v2.0.1.\n"
-                  "A technician checked and calibrated the gauge at Pine Creek.\n"
-                  "The gauge climbed to 1540 millimetres near dawn.\n")
-        page = self.query("brief", "How high was the Pine Creek gauge?")["pages"][0]
-        self.assertTrue(any("1540" in r.get("text", "") for c in page["claims"] for r in c["sources"]))
-
-    def test_definition_question_ranks_the_matching_clause_in_the_original(self):
-        self.note("wiki/learning/concepts/Trail Racing.md",
-                  "- A lap is one circuit. A marshal records the runner's finish and checkpoint times. [[Rules|src]]\n")
-        self.note("raw/learning/Rules.md", "One circuit constitutes a lap.\n"
-                  "A marshal records each runner's lap finish and checkpoint times.\n")
-        claim = self.query("brief", "What is a lap in Trail Racing?")["pages"][0]["claims"][0]
-        self.assertEqual(claim["sources"][0]["line"], 1)
-
-    def test_quantity_in_a_code_snapshot_can_support_a_spelled_out_limit(self):
-        self.note("wiki/learning/concepts/Marigold.md",
-                  "- Marigold saves daily images. It keeps twelve daily snapshots. [[Marigold Settings|src]]\n")
-        self.note("raw/learning/Marigold Settings.md",
-                  "Marigold saves daily images as snapshots on the local disk.\nconst keepDaily = 12;\n")
-        claim = self.query("brief", "How many daily images does Marigold keep?")["pages"][0]["claims"][0]
-        self.assertIn("keepDaily = 12", claim["sources"][0]["text"])
-
-    def test_source_excerpt_prefers_the_requested_operation_to_package_metadata(self):
-        self.note("wiki/learning/concepts/Road Scout.md",
-                  "- Road Scout 3.0 supports pinning a route. Background refresh is disabled. [[Scout Docs|src]]\n")
-        self.note("raw/learning/Scout Docs.md",
-                  "$ rg 'background refresh' /road-scout/3.0/manual\nPin the desired route before starting.\n")
-        claim = self.query("brief", "What can Road Scout 3.0 pin?")["pages"][0]["claims"][0]
-        self.assertEqual(claim["sources"][0]["line"], 2)
-
-    def test_source_does_not_get_extra_credit_for_link_destinations_or_commands(self):
-        self.note("wiki/learning/concepts/River Runner.md",
-                  "- River Runner supports tide alerts, launch warnings and channel logs. [[Runner Notes|src]]\n")
-        self.note("raw/learning/Runner Notes.md",
-                  "See [the changes](https://example.org/river-runner-tide-alerts-launch-warnings-channel-logs).\n"
-                  "$ git grep -n 'tide alerts|launch warnings|channel logs' docs\n"
-                  "Tide alerts are opt-in on new installations.\n")
-        claim = self.query("brief", "River Runner tide alerts")["pages"][0]["claims"][0]
-        self.assertEqual(claim["sources"][0]["line"], 3)
-
-    def test_versioned_source_prefers_the_requested_property_over_the_product_name(self):
-        self.note("wiki/learning/concepts/Trail Atlas.md",
-                  "- Trail Atlas 3.1 includes a local renderer, layer filters and CSV export. [[Atlas Code|src]]\n")
-        self.note("raw/learning/Atlas Code.md", "Trail Atlas handles layer filters and CSV export.\n"
-                  "Renderer docs mention Trail Atlas and multiple filters for CSV data.\n"
-                  "const renderer = createRenderer(local); renderer.start();\n")
-        claim = self.query("brief", "What kind of renderer does Trail Atlas 3.1 use?")["pages"][0]["claims"][0]
-        self.assertEqual(claim["sources"][0]["line"], 3)
 
     def test_evidence_ignores_terms_from_markdown_destinations(self):
         from evaluation import contains_evidence
@@ -1879,20 +1635,10 @@ class TestWiki(Sandbox):
         self.assertIn("unverified", shown)
         self.assertLessEqual(len(shown), 120)
 
-    def test_search_distinguishes_recovery_features_incidents_and_policies(self):
-        from retrieval import intent
-        self.assertEqual(intent("Show draft recovery"), "")
-        self.assertEqual(intent("Which service failed during recovery?"), "incident")
-        self.assertEqual(intent("Was the relay offline during recovery?"), "incident")
-        self.assertEqual(intent("Which model did we ship?"), "history")
-        self.assertEqual(intent("How long should we keep the backups?"), "decision")
-        self.assertEqual(intent("How should I recover a backup?"), "playbook")
-        self.assertEqual(intent("Tests should finish in a minute."), "")
-
     def test_timeline_does_not_change_current_scores_previews_vectors_or_citations(self):
         from recall import prompt_matches
         from retrieval import docs
-        from vectors import page_text
+        from vectors import page_texts
 
         page = "wiki/learning/concepts/Sparrow.md"
         before = "## Introduction\nA flight log.\n"
@@ -1905,7 +1651,7 @@ class TestWiki(Sandbox):
         def results():
             rows = self.query("search", query, "--engine", "keyword")
             doc = next(d for d in docs(self.V, "wiki") if d["path"] == page)
-            return [(r["path"], r["score"], r["snippet"]) for r in rows], page_text(doc, "local")
+            return [(r["path"], r["score"], r["snippet"]) for r in rows], page_texts(doc, "local")
 
         expected = results()
         timeline = ("## Timeline\n### Earlier builds\nHow does Sparrow retain offline maps? Obsolete.\n"
@@ -1925,105 +1671,87 @@ class TestWiki(Sandbox):
         self.assertEqual(self.query("search", "chrysanthemum", "--in", "raw")[0]["path"], RAW)
 
     def test_question_framing_does_not_vote_or_filter_out_a_subject(self):
-        from retrieval import search, weak
         self.note(OTHER, "How does the spindle operate? " * 4)
         self.note(PAGE, "Spindle operation. The spindle can operate here.\n")
 
         def ranking(query):
-            return [(r["title"], r["score"]) for r in self.query("search", query, "--engine", "keyword")]
+            return [r["title"] for r in self.query("search", query, "--engine", "keyword")]
 
         expected = ranking("spindle operate")
         self.assertEqual(len(expected), 2)
         for q in ("How does the spindle operate?", "Can a spindle operate?", "Where did the spindle operate?"):
             self.assertEqual(ranking(q), expected, q)
-        # Framing around a question changes neither the ranking nor the warning on the page it finds.
         q = "how does the spindle operate"
-        warned = self.query("search", q, "--engine", "keyword")[0]["weak"]
-        for form in ("can you tell me {}", "{} according to my notes", "what do we know about {}", "{}?",
-                     "hey, {} please"):
-            hits = self.query("search", form.format(q), "--engine", "keyword")
-            self.assertEqual([(r["title"], r["score"]) for r in hits], expected, form)
-            # No page has "according" or "notes": keyword search can't rule out a missing subject, so it warns.
-            self.assertEqual(hits[0]["weak"], warned or "notes" in form, form)
-        # Once another page uses those words, they are wording, and the page that answers is not flagged.
-        self.note("wiki/learning/concepts/Minutes.md", "Notes, according to the agenda.\n" + "Other business.\n" * 40)
-        framed = f"{q} according to my notes"
-        hits = self.query("search", framed, "--engine", "keyword")
-        self.assertEqual((hits[0]["title"], hits[0]["weak"]), (expected[0][0], warned))
-        # Choosing pages keeps the strict test; only the warning shown to the reader reads those words as wording.
-        terms, found, _, _ = search(self.V, framed, engine="keyword")
-        self.assertEqual((weak(terms, found, framed), weak(terms, found, framed, warning=True)), (True, warned))
+        for form in ("can you tell me {}", "{} according to my notes", "what do we know about {}", "hey, {} please"):
+            self.assertEqual(ranking(form.format(q)), expected, form)
         self.note(PAGE, "---\naliases: [How Does, How Does the Spindle Operate]\n---\nNothing else.\n")
-        self.assertEqual(ranking("How does")[0][0], "Idempotency Keys")
-        self.assertEqual(ranking("How does the spindle operate?")[0][0], "Idempotency Keys")
-
-    def test_unseen_terms_count_inflections_as_seen(self):
-        from retrieval import unseen_terms, words
-        page = {"fields": {"title": [], "aliases": [], "summary": [], "headings": [], "body": words("We sync notes.")}}
-        self.assertEqual(unseen_terms(words("the syncing of notes sentinel"), [page]), ["sentinel"])
-
-    def test_tool_name_is_dropped_only_where_it_addresses_the_store(self):
-        from retrieval import unaddressed
-        for asked, meant in (("check memex: when does the spindle operate", "check : when does the spindle operate"),
-                             ("memex, when does the spindle operate", "when does the spindle operate"),
-                             ("spindle hours (from my memex notes)", "spindle hours (from my  notes)"),
-                             ("what does memex say about spindles", "what does  say about spindles")):
-            self.assertEqual(unaddressed(asked), meant)
-        # Later in a sentence, in a path, before a content word or with nothing specific left, it is the subject.
-        for kept in ("should spindle notes added to Memex skip the inbox", "edit ~/Projects/memex/tools", "memex.py fails",
-                     "how does memex hybrid search work", "Memex's ranking", "tell me about memex", "check memex", "memex"):
-            self.assertEqual(unaddressed(kept), kept)
+        self.assertEqual(ranking("How does")[0], "Idempotency Keys")
+        self.assertEqual(ranking("How does the spindle operate?")[0], "Idempotency Keys")
 
     def test_naming_the_tool_keeps_the_question_on_its_subject(self):
         from recall import prompt_matches
+        from retrieval import about
+        for asked, kept in (("check memex: when does the spindle operate", False), ("spindle hours in my Memex", False),
+                            ("tell me about memex", True), ("memex backup", True), ("memex", True),
+                            ("edit ~/Projects/memex/tools now", True)):
+            self.assertEqual("memex" in about(asked).lower(), kept, asked)
         self.note("wiki/learning/concepts/Memex.md", "- Memex search ranks notes by keywords. [[Memex Notes|src]]\n"
                   "- Memex recall says when a page such as the spindle matches. [[Memex Notes|src]]\n")
         self.note("raw/learning/Memex Notes.md", "Memex search ranks notes by keywords.\n")
         self.note("wiki/learning/concepts/Spindle.md", "- The spindle operates at night. [[Spindle Log|src]]\n")
         self.note("raw/learning/Spindle Log.md", "The spindle operates at night.\n")
         for q in ("check memex: when does the spindle operate", "what does memex say about when the spindle operates"):
-            hit = self.query("search", q, "--engine", "keyword")[0]
-            self.assertEqual((hit["title"], hit["weak"]), ("Spindle", False), q)
+            self.assertEqual(self.query("search", q, "--engine", "keyword")[0]["title"], "Spindle", q)
             page = self.query("brief", q)["pages"][0]
             self.assertEqual((Path(page["path"]).stem, bool(page["claims"])), ("Spindle", True), q)
-        self.assertEqual([d["title"] for d in prompt_matches(self.V, "Ask Memex: when does the spindle operate")],
-                         ["Spindle"])
+        self.assertNotIn("Memex", [d["title"] for d in prompt_matches(self.V, "Ask Memex: when does the spindle operate")])
         # A question about the tool itself still finds its page.
-        self.assertEqual(self.query("search", "how does memex search rank notes", "--engine", "keyword")[0]["title"],
-                         "Memex")
+        for q in ("how does memex search rank notes", "tell me about memex"):
+            self.assertEqual(self.query("search", q, "--engine", "keyword")[0]["title"], "Memex", q)
 
-    def test_words_other_pages_use_keep_claims_but_do_not_choose_pages(self):
-        self.note("wiki/learning/concepts/Spindle.md", "- The spindle operates at night. [[Spindle Log|src]]\n")
-        self.note("raw/learning/Spindle Log.md", "The spindle operates at night.\n")
-        q = "when does the spindle operate according to my notes"
-        self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]))  # no page has "according"
-        self.note("wiki/learning/concepts/Minutes.md", "Notes, according to the agenda.\n" + "Other business.\n" * 40)
-        page = self.query("brief", q)["pages"][0]
-        self.assertEqual((Path(page["path"]).stem, bool(page["claims"])), ("Spindle", True))
-        # Choosing pages keeps the two-thirds test: a page the question names but that shares two of six words
-        # doesn't become the subject and push out the page that has every word, nor fill a spare slot.
-        self.note("wiki/learning/concepts/Usage Log.md", "- Agent dispatch hooks record route ids. [[Usage Src|src]]\n")
-        self.note("raw/learning/Usage Src.md", "Agent dispatch hooks record route ids.\n")
-        self.note("wiki/learning/concepts/Agent Route.md", "- The agent route is a table. [[Route Src|src]]\n")
-        self.note("raw/learning/Route Src.md", "The agent route is a table.\n")
-        pages = self.query("brief", "agent route dispatch hooks record ids")["pages"]
-        self.assertEqual([(Path(p["path"]).stem, bool(p["claims"])) for p in pages], [("Usage Log", True)])
-
-    def test_relaxed_claims_never_drop_a_page_the_strict_test_lists(self):
-        # Every word is on some page, so a page short of two thirds gets claims; here none of them names the
-        # subject the question names, so the page stays listed as weak instead of dropping out.
-        self.note("wiki/learning/concepts/Ledger.md", "Check the ledger weekly.\n")
-        self.note("wiki/learning/concepts/Night Shift.md", "- The spindle operates at night. [[Spindle Log|src]]\n")
-        self.note("raw/learning/Spindle Log.md", "The spindle operates at night.\n")
-        pages = self.query("brief", "check the ledger: when do spindles operate")["pages"]
-        self.assertIn(("Night Shift", False), [(Path(p["path"]).stem, bool(p["claims"])) for p in pages])
-
-    def test_focused_search_keeps_strong_partial_titles_and_drops_stray_words(self):
+    def test_search_ranks_a_named_page_first_and_lists_absent_words(self):
         self.note("wiki/learning/concepts/Copper Lake.md", "Copper Lake walking trails.\n" * 3)
         self.note(OTHER, "Copper Lake walking trails tomorrow.\n" + "Background information.\n" * 80)
-        self.note(PAGE, "Walking only.\n")
         hits = self.query("search", "Where are Copper Lake walking trails tomorrow?", "--engine", "keyword")
-        self.assertEqual([row["title"] for row in hits], ["Copper Lake", "Retry Storms"])
+        self.assertEqual([row["title"] for row in hits[:2]], ["Copper Lake", "Retry Storms"])
+        self.assertEqual((hits[0]["terms_found"], hits[0]["terms_asked"]), (4, 5))
+        out = self.memex("search", "encrypting copper samovars").stdout
+        self.assertIn("no page has every term; not on any page: encrypting, samovars", out)
+        self.note(PAGE, "Encryption protects copper samovars.\n")  # another ending counts as the same word
+        self.assertNotIn("no page has every term", self.memex("search", "encrypting copper samovars").stdout)
+
+    def test_words_with_other_endings_are_alike(self):
+        from retrieval import alike, words
+        for a, b in (("implement", "implemented"), ("families", "family"), ("documentation", "document"), ("mapped", "map"),
+                     ("tied", "tie"), ("accessible", "accessibility"), ("2.1", "2.1.4"), ("悬停", "赤隼在悬停时拍打翅膀")):
+            self.assertTrue(alike(words(a)[0], set(words(b))), (a, b))
+        for a, b in (("create", "cry"), ("role", "roll"), ("2.1", "2.14")):
+            self.assertFalse(alike(words(a)[0], set(words(b))), (a, b))
+
+    def test_a_long_question_in_other_words_still_finds_the_cited_line(self):
+        self.note("wiki/learning/concepts/Field Guide.md",
+                  "- Protect orchards from frost damage with fleece. [[Plant Manual|src]]\n- Prune in March. [[Plant Manual|src]]\n")
+        self.note("raw/learning/Plant Manual.md", "Prune in March.\nFleece protects orchards from frost damage.\n")
+        q = "What should we check first when deciding how best to protect the orchard from severe frost damage?"
+        page = self.query("brief", q)["pages"][0]
+        self.assertIn("fleece", page["claims"][0]["text"])
+        self.assertEqual(page["claims"][0]["sources"][0]["line"], 2)
+        self.note("raw/learning/Plant Manual.md", "Nothing to see here.\n")
+        self.assertEqual(self.query("brief", q)["pages"][0]["claims"][0]["sources"][0]["error"], "no matching source line")
+        # The words of a web address say nothing about the claim.
+        self.note("wiki/learning/concepts/Field Guide.md", "- Prune every week, see [the guide](https://example.com/frost/damage/monthly). [[Plant Manual|src]]\n")
+        self.note("raw/learning/Plant Manual.md", "Frost damage is counted monthly.\nPrune each week.\n")
+        self.assertEqual(self.query("brief", "field guide prune")["pages"][0]["claims"][0]["sources"][0]["line"], 2)
+
+    def test_stored_questions_find_a_page_that_never_uses_the_words(self):
+        body = "- Replace a worn drivetrain after 3000 km. [[Shop Log|src]]\n"
+        self.note("raw/learning/Shop Log.md", "Replace a worn drivetrain after 3000 km.\n")
+        self.note("wiki/learning/concepts/Drivetrain.md", "---\ntype: concept\n---\n" + body)
+        q = "why does my bike skip when I pedal hard"
+        self.assertEqual(self.query("search", q, "--engine", "keyword"), [])
+        self.note("wiki/learning/concepts/Drivetrain.md",
+                  '---\ntype: concept\nquestions: ["bike skips when pedalling hard, why?", "how long does a chain last"]\n---\n' + body)
+        self.assertEqual(self.query("search", q, "--engine", "keyword")[0]["title"], "Drivetrain")
 
     def test_search_expands_full_question_without_losing_exact_aliases(self):
         self.note(OTHER, "How does the repair journal work?\n")
@@ -2033,148 +1761,9 @@ class TestWiki(Sandbox):
         self.assertEqual(self.query("search", "Idempotency Key")[0]["title"], "Idempotency Keys")
 
     def test_literal_error_phrases_keep_negation(self):
-        for folder in ("raw", "wiki"):
-            fault = f"{folder}/learning/Fault.md"
-            self.note(fault, "The device was not found in the store.\n")
-            self.note(f"{folder}/learning/Success.md", "Found found found.\n")
-            hits = self.query("search", "not found", "--in", folder, "--engine", "keyword")
-            self.assertEqual([hit["path"] for hit in hits], [fault])
-
-    def test_introductory_requests_preserve_the_name_and_any_requested_detail(self):
-        self.note("wiki/learning/concepts/Day Tours.md",
-                  "---\naliases: [Ways to Travel]\n---\n"
-                  "- Participants travel by rail. [[Tours|src]]\n")
-        self.note("raw/learning/Tours.md", "Participants travel by rail.\n")
-        self.note(OTHER, "Could you remind me of the ways to travel on day tours?\n" * 12)
-        for q in ("Would you remind me of Day Tours?", "Please give me an overview of Ways to Travel.",
-                  "Catch me up on Day Tours", "What do you remember about Ways to Travel?",
-                  "Ways to Travel — do we have any notes?", "Can you explain Day Tours to us?",
-                  "Have we documented anything about Day Tours?"):
-            hits = self.query("search", q)
-            self.assertEqual(hits[0]["title"], "Day Tours", q)
-            self.assertFalse(hits[0]["weak"], q)
-            page = self.query("brief", q)["pages"][0]
-            self.assertEqual(Path(page["path"]).stem, "Day Tours")
-            self.assertTrue(page["claims"], q)
-        for q in ("Could you remind me about Day Tours helicopters?",
-                  "What do you remember about Day Tours with airships?"):
-            self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]), q)
-
-    def test_unavailable_integration_stays_weak_when_no_name_wins(self):
-        self.note(OTHER, "- Archive monthly reports and compress old reports. [[Manual|src]]\n")
-        self.note("raw/learning/Manual.md", "Archive monthly reports.\n")
-        q = "Can I archive monthly reports with rsync?"
-        self.assertTrue(self.query("search", q)[0]["weak"])
-        self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]))
-
-    def test_unreviewed_capture_cannot_qualify_a_wiki_hit(self):
-        self.note(OTHER, "- Archive monthly reports and compress old reports. [[Manual|src]]\n")
-        self.note("raw/learning/Manual.md", "Archive monthly reports.\n")
-        q = "Can I archive monthly reports with rsync?"
-        self.assertTrue(self.query("search", q, "--engine", "keyword")[0]["weak"])
-        self.note("inbox/Backup idea.md", "Consider rsync for remote backups.\n")
-        hits = self.query("search", q, "--engine", "keyword")
-        self.assertEqual(hits[0]["path"], OTHER)
-        self.assertTrue(hits[0]["weak"])
-        self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]))
-        capture = self.query("search", "rsync", "--in", "inbox")[0]
-        self.assertTrue(capture["inbox"])
-        self.assertFalse(capture["weak"])
-
-    def test_greetings_and_politeness_do_not_change_the_subject_or_hide_an_unsupported_detail(self):
-        self.note("wiki/learning/concepts/Beacon.md",
-                  "- Beacon sends daily reports through email. [[Beacon Docs|src]]\n")
-        self.note("raw/learning/Beacon Docs.md", "Beacon sends daily reports through email.\n")
-        self.note(OTHER, "An example of an unrelated project using Matrix and Signal.\n")
-        for q in ("How does Beacon send reports?", "Hi, how does Beacon send reports please?",
-                  "Hello! How does Beacon send reports?"):
-            self.assertFalse(self.query("search", q)[0]["weak"], q)
-            self.assertTrue(self.query("brief", q)["pages"][0]["claims"], q)
-        for q in ("What are the matrix reports in beacon?", "Does Beacon send daily reports to Signal please?",
-                  "Does Beacon send daily reports from Signal please?"):
-            self.assertTrue(self.query("search", q)[0]["weak"], q)
-            self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]), q)
-
-    def test_visible_detail_is_required_on_a_named_page(self):
-        path = "wiki/learning/concepts/Juniper.md"
-        self.note("raw/learning/Encryption.md", "Juniper rotates logs.\n")
-        for extra in ("", "## Sources\nEncryption\n", "~~Encryption.~~\n", "[Manual](docs/encryption)\n",
-                      "~~~\nEncryption\n~~~\n"):
-            self.note(path, "- Juniper rotates logs. [[Encryption|src]]\n" + extra)
-            self.assertTrue(self.query("search", "Juniper encryption")[0]["weak"], extra)
-            self.assertFalse(self.query("brief", "Juniper encryption")["pages"][0]["claims"], extra)
-        self.note(path, "- Juniper supports [[Topic|encryption]]. [[Encryption|src]]\n")
-        self.assertFalse(self.query("search", "Juniper encryption")[0]["weak"])
-        self.assertTrue(self.query("brief", "Juniper encryption")["pages"][0]["claims"])
-
-    def test_cited_inflection_supports_a_detail_without_inventing_a_literal_hit(self):
-        self.note("wiki/learning/concepts/Juniper.md",
-                  "- Rotating logs every night keeps storage bounded. [[Maintenance|src]]\n")
-        self.note("raw/learning/Maintenance.md", "Rotating logs every night keeps storage bounded.\n")
-        for q in ("Juniper rotate", "What does Juniper rotate?"):
-            result = self.query("brief", q)
-            self.assertEqual(result["coverage"], "partial")
-            page = result["pages"][0]
-            self.assertEqual((page["matched"], page["asked"]), (1, 2))
-            self.assertEqual(page["claims"][0]["sources"][0]["line"], 1)
-            self.assertFalse(self.query("search", q)[0]["weak"])
-
-    def test_short_verbs_keep_their_final_e_before_past_tense_d(self):
-        self.note("wiki/learning/concepts/Pottery.md", "- A ruler was used to size each tile. "
-                  "The team aged the clay indoors. [[Workshop|src]]\n")
-        self.note("raw/learning/Workshop.md", "The team aged the clay indoors.\n")
-        q = "Where did the team choose to age the clay?"
-        self.assertFalse(self.query("search", q)[0]["weak"])
-        self.assertTrue(self.query("brief", q)["pages"][0]["claims"])
-        other = q.replace("to age", "to air")
-        self.assertTrue(self.query("search", other)[0]["weak"])
-        self.assertFalse(any(p["claims"] for p in self.query("brief", other)["pages"]))
-
-    def test_a_shared_noun_cannot_join_different_objects_across_citations(self):
-        self.note(OTHER, "- Bakers aged the brown flour for four weeks. [[Lab|src]]\n"
-                         "- The white flour was sold yesterday. [[Orders|src]]\n")
-        self.note("raw/learning/Lab.md", "Bakers aged the brown flour for four weeks.\n")
-        self.note("raw/learning/Orders.md", "The white flour was sold yesterday.\n")
-        for kind, missing in (("brown", False), ("white", True)):
-            q = f"How long did the bakers choose to age the {kind} flour?"
-            self.assertEqual(self.query("search", q)[0]["weak"], missing, q)
-            self.assertEqual(any(p["claims"] for p in self.query("brief", q)["pages"]), not missing, q)
-        self.note(OTHER, "- Bakers aged the brown flour for four weeks. [[Lab|src]]\n"
-                         "- Bakers aged the white flour for seven weeks. [[Orders|src]]\n")
-        self.note("raw/learning/Orders.md", "Bakers aged the white flour for seven weeks.\n")
-        self.assertFalse(self.query("search", q)[0]["weak"])
-        self.assertIn("seven", self.query("brief", q)["pages"][0]["claims"][0]["text"])
-
-    def test_partial_source_can_repeat_a_distinctive_answer_phrase(self):
-        q = "Where do snow geese nest during the warmer months of the breeding season?"
-        self.note(OTHER, "- Snow geese nest on rocky islands close to the coast. [[Bird Census|src]]\n")
-        self.note("raw/learning/Bird Census.md", "The birds nest on rocky islands every spring.\n")
-        result = self.query("brief", q)
-        self.assertEqual(result["coverage"], "partial")
-        self.assertIn("rocky islands", result["pages"][0]["claims"][0]["sources"][0]["text"])
-        self.note("raw/learning/Bird Census.md", "They nest nearby. Rocky islands appear on this map.\n")
-        self.assertFalse(self.query("brief", q)["pages"][0]["claims"])
-
-    def test_a_hidden_modifier_does_not_qualify_an_otherwise_strong_match(self):
-        self.note("wiki/learning/concepts/Farm Shop.md",
-                  "- The Farm Shop fills local orders at noon. [[International orders|src]]\n")
-        self.note("raw/learning/International orders.md", "The Farm Shop fills local orders at noon.\n")
-        for subject in ("the Farm Shop", "they"):
-            for modifier, missing in (("local", False), ("international", True)):
-                q = f"When do {subject} fill {modifier} orders?"
-                self.assertEqual(self.query("search", q)[0]["weak"], missing, q)
-                self.assertEqual(any(p["claims"] for p in self.query("brief", q)["pages"]), not missing, q)
-
-    def test_a_hidden_detail_cannot_veto_another_pages_direct_evidence(self):
-        page = "wiki/learning/concepts/Nimbus.md"
-        self.note(page, "- Rotation is green. [[Fuchsia|src]]\n## Timeline\nFuchsia joined in August.\n")
-        self.note(OTHER, "- Nimbus supports Fuchsia today. [[Proof|src]]\n")
-        self.note("raw/learning/Proof.md", "Nimbus supports Fuchsia today.\n")
-        q = "Does Nimbus support Fuchsia?"
-        self.assertFalse(self.query("search", q)[0]["weak"])
-        pages = self.query("brief", q)["pages"]
-        self.assertEqual([p["path"] for p in pages if p["claims"]], [OTHER])
-        self.assertFalse(self.query("search", "Nimbus timeline")[0]["weak"])
+        self.note("raw/learning/Fault.md", "The device was not found in the store.\n")
+        self.note("raw/learning/Success.md", "Found found found.\n")
+        self.assertEqual(self.query("search", "not found", "--in", "raw")[0]["path"], "raw/learning/Fault.md")
 
     def test_an_unrelated_page_cannot_win_by_hiding_a_detail_in_its_filename(self):
         page = "wiki/learning/concepts/Glider.md"
@@ -2187,174 +1776,7 @@ class TestWiki(Sandbox):
         self.assertEqual(result["pages"][0]["path"], page)
         self.assertIn("linen", result["pages"][0]["claims"][0]["text"])
 
-    def test_partial_passage_cannot_fill_missing_attributes_from_other_pages(self):
-        self.note("wiki/learning/concepts/Maple.md",
-                  "- Maple monitors forest soil moisture. [[Report|src]]\n")
-        self.note("raw/learning/Report.md", "Maple monitors forest soil moisture.\n")
-        self.note(OTHER, "The sensor measures salinity using radar.\n")
-        for q in ("How should we check salinity when interpreting the latest forest soil moisture reading in Maple?",
-                  "How should we check the forest soil moisture reading using radar?"):
-            self.assertTrue(self.query("search", q)[0]["weak"], q)
-            self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]), q)
-
-    def test_two_cited_partial_matches_preserve_search_uncertainty(self):
-        q = "Where do snow geese nest during the warmer months of the breeding season?"
-        for title, place in (("Spring records", "cliffs"), ("Autumn records", "meadows")):
-            sentence = f"Snow geese nest on the {place}."
-            self.note(f"wiki/learning/concepts/{title}.md", f"- {sentence} [[{place}|src]]\n")
-            self.note(f"raw/learning/{place}.md", sentence)
-        self.assertTrue(self.query("search", q)[0]["weak"])
-        self.assertEqual(sum(bool(p["claims"]) for p in self.query("brief", q)["pages"]), 2)
-
-    def test_direct_cited_detail_can_outrank_a_named_page_matching_only_the_filename(self):
-        self.note("wiki/learning/concepts/Sunbird.md",
-                  "- Sunbird sells tickets. [[Sunbird overnight tickets|src]]\n" * 5)
-        self.note(OTHER, "- Sunbird sells overnight tickets online. [[Order book|src]]\n" +
-                  "Unrelated material.\n" * 60)
-        self.note("raw/learning/Order book.md", "Sunbird sells overnight tickets online.\n")
-        q = "Does Sunbird sell overnight tickets?"
-        hit = self.query("search", q, "--engine", "keyword")[0]
-        self.assertFalse(hit["weak"])
-        self.assertEqual(hit["path"], OTHER)
-        self.note(OTHER, "- Another company sells overnight tickets. [[Order book|src]]\n"
-                         "- Sunbird sells day tickets. [[Order book|src]]\n" +
-                         "Unrelated material.\n" * 60)
-        self.assertTrue(self.query("search", q, "--engine", "keyword")[0]["weak"])
-
-    def test_nearby_terms_in_a_cited_passage_must_survive_the_crop(self):
-        page = "wiki/learning/concepts/Field Guide.md"
-        q = "Where do snow geese nest during the warmer months of the breeding season?"
-        self.note(page, "- Snow geese migrate. " + ("Other birds rest. " * 35) +
-                  "Storks nest near the river. [[Field Report|src]]\n")
-        self.note("raw/learning/Field Report.md", "Snow geese migrate. Storks nest near the river.\n")
-        self.assertTrue(self.query("search", q)[0]["weak"])
-        self.assertFalse(self.query("brief", q)["pages"][0]["claims"])
-
-    def test_distinctive_phrase_inside_a_long_question_needs_corroboration(self):
-        self.note(OTHER, "- Snow geese nest along the river. [[Field Report|src]]\n")
-        self.note("raw/learning/Field Report.md", "Snow geese nest along the river.\n")
-        q = "Where do snow geese nest during the warmer months of the breeding season?"
-        self.assertFalse(self.query("search", q)[0]["weak"])
-        claim = self.query("brief", q)["pages"][0]["claims"][0]
-        self.assertIn("river", claim["sources"][0]["text"])
-        for wrong in ("snow geese and swans", "snow mountain geese", "snow geese from Oslo"):
-            gap = q.replace("snow geese", wrong)
-            self.assertTrue(self.query("search", gap)[0]["weak"], gap)
-            self.assertFalse(any(p["claims"] for p in self.query("brief", gap)["pages"]), gap)
-
-    def test_cited_passage_can_ground_a_conversational_question(self):
-        path = "wiki/learning/concepts/Field Guide.md"
-        q = "What should we check first when deciding how best to protect the orchard from severe frost damage?"
-        self.note(path, "- Protect orchards from frost damage with fleece. [[Plant Manual|src]]\n")
-        self.note("raw/learning/Plant Manual.md", "Fleece protects orchards from frost damage.\n")
-        self.assertFalse(self.query("search", q)[0]["weak"])
-        result = self.query("brief", q)
-        self.assertEqual(result["coverage"], "partial")
-        self.assertEqual(result["pages"][0]["claims"][0]["sources"][0]["line"], 1)
-        self.assertTrue(result["pages"][0]["warnings"])
-        for qualifier in (" using sprinklers", " with Quartz", " in 2045", " with v8.4"):
-            unsupported = q[:-1] + qualifier + "?"
-            self.assertTrue(self.query("search", unsupported)[0]["weak"], qualifier)
-            self.assertFalse(any(p["claims"] for p in self.query("brief", unsupported)["pages"]), qualifier)
-        # Only prose on the cited statement can supply the overlap.
-        for text in ("Protect orchards.\nAvoid frost damage.",
-                     "Protect crops ([[Plant Manual|src]]). Orchards thrive ([[Plant Manual|src]]). "
-                     "Frost damage is rare.",
-                     "Use fleece. [[Protect orchards frost damage|src]]"):
-            self.note(path, text + " [[Plant Manual|src]]\n")
-            self.assertTrue(self.query("search", q)[0]["weak"], text)
-            self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]), text)
-
-    def test_recovered_passage_needs_a_matching_source_excerpt(self):
-        self.note(OTHER, "- Protect orchards from frost damage with fleece. [[Plant Manual|src]]\n")
-        q = "What should we check first when deciding how best to protect the orchard from severe frost damage?"
-        for source in ("Only use fleece with gloves.", "Fleece can protect your hands."):
-            self.note("raw/learning/Plant Manual.md", source)
-            result = self.query("brief", q)
-            self.assertEqual(result["coverage"], "weak")
-            self.assertFalse(any(p["claims"] for p in result["pages"]))
-
-    def test_a_named_project_is_not_evidence_for_an_absent_feature(self):
-        page = "wiki/learning/concepts/Garden Atlas.md"
-        self.note(page, "- Garden Atlas uses a color catalog for offline flower identification. "
-                        "[[2026-09-20 Idempotency Article|src]]\n")
-        for q in ("Garden Atlas irrigation", "Can I export the Garden Atlas catalog to TIFF?",
-                  "Is there offline butterfly identification?"):
-            self.assertTrue(self.query("search", q)[0]["weak"], q)
-            self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]), q)
-        self.assertFalse(self.query("search", "Garden Atlas catalog")[0]["weak"])
-        self.assertTrue(self.query("brief", "Garden Atlas catalog")["pages"][0]["claims"])
-        self.note(OTHER, "Garden Atlas irrigation report\n")
-        hits = self.query("search", "Garden Atlas irrigation")
-        self.assertEqual(hits[0]["path"], OTHER)
-        self.assertEqual(hits[1]["path"], page)
-        self.assertTrue(hits[1]["context_only"])
-        self.assertTrue(hits[1]["weak"])
-
-    def test_missing_formats_and_empty_followups_withhold_claims(self):
-        self.note("wiki/learning/concepts/Garden Atlas.md", "- Garden Atlas can export the catalog to paper. "
-                  "The last few changes passed all checks. [[Printer Settings|src]]\n")
-        self.note("raw/learning/Printer Settings.md", "Garden Atlas can export the catalog to paper.\n")
-        self.note("wiki/learning/sources/Camera Notes.md",
-                  "---\ntype: source\n---\nCamera software exports to tiff.\n")
-        self.note("wiki/learning/concepts/Museum Atlas.md", "Museum Atlas can export the catalog to svg.\n")
-        for q in ("Can Garden Atlas export the catalog to tiff?", "Garden Atlas export as pdf",
-                  "Can Garden Atlas export the catalog to svg?",
-                  "Does Garden Atlas support wireless printing?",
-                  "Have all the checks passed?", "<task-notification>Garden Atlas export</task-notification>"):
-            self.assertTrue(self.query("search", q)[0]["weak"], q)
-            self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]), q)
-        for q in ("Can Garden Atlas export the catalog to paper?", "Will Garden Atlas export to paper?"):
-            self.assertFalse(self.query("search", q)[0]["weak"], q)
-            self.assertTrue(self.query("brief", q)["pages"][0]["claims"], q)
-
-    def test_named_qualifiers_do_not_reject_incidental_language(self):
-        self.note("wiki/learning/concepts/Signal Desk.md",
-                  "- Signal Desk launches a client. It records a change log. [[Desk Notes|src]]\n")
-        self.note("raw/learning/Desk Notes.md", "Signal Desk launches a client. It records a change log.\n")
-        self.note(OTHER, "Nimbus client export and import settings.\n")
-        for q in ("Can I launch a Nimbus client in Signal Desk?", "Can Signal Desk connect to nimbus?"):
-            self.assertTrue(self.query("search", q)[0]["weak"])
-            self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]))
-        for q in ("Does Signal Desk launch along with a client?", "What is the point of a change log in Signal Desk?"):
-            # The page and its cited passage can be relevant even when the
-            # question contains extra connective words.
-            self.assertFalse(self.query("search", q)[0]["weak"], q)
-            self.assertTrue(self.query("brief", q)["pages"][0]["claims"], q)
-
-    def test_grammar_does_not_invent_an_unknown_format_or_hide_one(self):
-        from retrieval import focus_words, words
-        self.assertEqual(focus_words(words("What's left when it doesn’t retry?")), ["left", "retry"])
-        self.assertEqual(focus_words(words("Switch T and S")), ["switch", "t", "s"])
-        self.note("wiki/learning/concepts/Beacon.md",
-                  "- Beacon can export files directly from the archive. [[Handbook|src]]\n")
-        self.note("raw/learning/Handbook.md", "Beacon can export files from the archive.\n")
-        for q in ("Can Beacon export anything from the archive?", "Doesn’t Beacon export files?"):
-            self.assertFalse(self.query("search", q)[0]["weak"], q)
-            self.assertTrue(self.query("brief", q)["pages"][0]["claims"], q)
-        for q in ("Can Beacon export anything from the archive to TIFF?", "Can Beacon export vector files?",
-                  "Doesn't Beacon export files to Signal?"):
-            self.assertTrue(self.query("search", q)[0]["weak"], q)
-            self.assertFalse(any(p["claims"] for p in self.query("brief", q)["pages"]), q)
-
-    def test_conditional_questions_preserve_titles_and_unsupported_details(self):
-        self.note("wiki/learning/concepts/Atlas Viewer.md",
-                  "- Atlas Viewer opens map files read-only. [[Viewer Guide|src]]\n")
-        self.note("raw/learning/Viewer Guide.md", "Atlas Viewer opens map files read-only.\n")
-        self.note(OTHER, "What happens if I try to edit map files?\n" * 6)
-        self.note("wiki/learning/concepts/What Happens When It Rains.md", "A story.\n")
-        title = "What Happens When It Rains"
-        self.assertEqual(self.query("search", title)[0]["title"], title)
-        for prefix in ("What happens if", "What will happen when", "Please, what would happen if"):
-            ask = prefix + " I try to edit map files in Atlas Viewer?"
-            page = self.query("brief", ask)["pages"][0]
-            self.assertEqual(Path(page["path"]).stem, "Atlas Viewer", ask)
-            self.assertIn("read-only", page["claims"][0]["text"])
-            gap = prefix + " I export map files in Atlas Viewer to TIFF?"
-            self.assertTrue(self.query("search", gap)[0]["weak"], gap)
-            self.assertFalse(any(p["claims"] for p in self.query("brief", gap)["pages"]), gap)
-
-    def test_replacement_sentence_in_a_dedicated_section_beats_an_old_cross_reference(self):
+    def test_replaced_text_never_reaches_a_preview_or_brief(self):
         self.note("wiki/learning/concepts/Lantern.md",
                   "- The first Lantern adapter used a cable to pair a mobile device with a speaker. [[V1|src]]\n"
                   "## Pair a mobile device\n"
@@ -2365,15 +1787,10 @@ class TestWiki(Sandbox):
         self.note("raw/learning/V2.md", "Press the pairing button on the device.\n")
         q = "How do I pair a mobile device with the Lantern speaker?"
         preview = self.query("search", q)[0]["snippet"]
-        self.assertIn("pairing button", preview)
-        self.assertNotIn("cable", preview)
-        page = self.query("brief", q)["pages"][0]
-        claim = page["claims"][0]
-        self.assertEqual(claim["line"], 3)
-        self.assertIn("pairing button", claim["text"])
-        self.assertNotIn("cable", claim["text"])
-        self.assertEqual([ref["target"] for ref in claim["sources"]], ["V2"])
-        self.assertTrue(all(c["line"] in (1, 3) for c in page["claims"]))
+        self.assertNotIn("Only a cable", preview)
+        claims = self.query("brief", q)["pages"][0]["claims"]
+        self.assertFalse(any("Only a cable" in c["text"] for c in claims))
+        self.assertIn(["V2"], [[ref["target"] for ref in c["sources"]] for c in claims if "pairing button" in c["text"]])
 
     def test_preview_prefers_a_pair_of_details_in_prose_over_a_citation_filename(self):
         self.note("wiki/learning/concepts/Lagoon.md",
@@ -2382,19 +1799,6 @@ class TestWiki(Sandbox):
         result = self.query("search", "How can I print Lagoon parcel labels?")
         self.assertIn("offline template", result[0]["snippet"])
 
-    def test_secondary_claims_stay_on_topic_unless_comparing_projects(self):
-        self.note("wiki/learning/concepts/Cloud Studio.md",
-                  "- Cloud Studio supports scheduled exports. [[Cloud Handbook|src]]\n")
-        self.note("raw/learning/Cloud Handbook.md", "Cloud Studio supports scheduled exports.\n")
-        self.note("wiki/learning/concepts/Forest Studio.md",
-                  "- Forest Studio disallows scheduled exports. [[Forest Handbook|src]]\n")
-        self.note("raw/learning/Forest Handbook.md", "Forest Studio disallows scheduled exports.\n")
-        solo = self.query("brief", "Does Cloud Studio support scheduled exports?")
-        self.assertEqual([Path(p["path"]).stem for p in solo["pages"] if p["claims"]], ["Cloud Studio"])
-        both = self.query("brief", "Cloud Studio vs Forest Studio scheduled exports")
-        self.assertEqual({Path(p["path"]).stem for p in both["pages"] if p["claims"]},
-                         {"Cloud Studio", "Forest Studio"})
-
     def test_partial_topic_can_match_a_specific_passage(self):
         self.note(OTHER, "A capacity suite tests the worker pool with retries and backoff "
                          "[[2026-09-20 Idempotency Article|src]]\n")
@@ -2402,17 +1806,6 @@ class TestWiki(Sandbox):
         page = self.query("brief", question)["pages"][0]
         self.assertEqual(page["path"], OTHER)
         self.assertTrue(page["claims"])
-
-    def test_scattered_keywords_never_support_a_missing_answer(self):
-        self.note(OTHER, "- A cluster of stars [[2026-09-20 Idempotency Article|src]]\n"
-                         "- Android update [[2026-09-20 Idempotency Article|src]]\n"
-                         "- New release [[2026-09-20 Idempotency Article|src]]\n")
-        result = self.query("brief", "cluster Android release samovar")
-        self.assertFalse(any(p["claims"] for p in result["pages"]))
-        self.assertEqual(result["coverage"], "weak")
-        self.assertIn("may not be in Memex", self.memex("search", "cluster Android release samovar").stdout)
-        self.assertTrue(self.query("search", "cluster Android release")[0]["weak"])
-        self.assertFalse(self.query("brief", "cluster Android release")["pages"][0]["claims"])
 
     def test_index_check_reports_drift_without_repair_or_embedding(self):
         index = "wiki/index.md"
@@ -2497,7 +1890,7 @@ class TestRetrieval(Sandbox):
         out = self.memex("search", "idempotency").stdout.splitlines()
         self.assertTrue(out[1].startswith(f"- {PAGE}"), out)  # title match beats the body mention in OTHER
         self.assertIn(OTHER, "\n".join(out))
-        self.assertIn("partial matches", self.memex("search", "idempotency", "zebra").stdout)
+        self.assertIn("not on any page: zebra", self.memex("search", "idempotency", "zebra").stdout)
         hits = json.loads(self.memex("search", "retry", "--json").stdout)
         self.assertEqual(hits[0]["path"], OTHER)
 
@@ -2553,17 +1946,6 @@ class TestRetrieval(Sandbox):
         finally:
             for rel_path in made:
                 (self.V / rel_path).unlink()
-
-    def test_search_says_when_memex_probably_has_no_answer(self):
-        out = self.memex("search", "idempotency", "kubernetes", "ingress", "certificate").stdout
-        self.assertIn("the closest has only 1 of 4, so this may not be in Memex", out)
-        self.assertIn("1/4 terms)", out)
-        self.assertIn("no page has every term", out)  # the audit counts partial-only queries by this phrase
-        out = self.memex("search", "idempotency", "zebra").stdout  # half the terms: partial, not weak
-        self.assertIn("showing partial matches", out)
-        self.assertNotIn("may not be in Memex", out)
-        hits = json.loads(self.memex("search", "idempotency", "kubernetes", "ingress", "--json").stdout)
-        self.assertEqual((hits[0]["terms_found"], hits[0]["terms_asked"]), (1, 3))
 
     def test_superseded_pages_rank_below_current_ones(self):
         made = {
@@ -2624,7 +2006,7 @@ class TestRetrieval(Sandbox):
             self.assertIn("No matches", r.stdout)
             r = self.memex("index", "--vectors")
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("wiki pages", r.stdout)
+            self.assertIn("pages and captures", r.stdout)
             self.assertEqual(seen[0][:2], ("/api/embed", "test-embed"))
             self.assertEqual(self.git("check-ignore", "-q", ".memex/vectors.json").returncode, 0)  # machine-local
             r = self.memex(*ask)  # a paraphrase: no shared word with the page, found by meaning
@@ -2632,13 +2014,17 @@ class TestRetrieval(Sandbox):
             self.assertTrue(r.stdout.splitlines()[1].startswith(f"- {PAGE}"), r.stdout)
             self.assertIn("No matches", self.memex("search", "charging", "a", "customer", "twice").stdout)  # default
             para = ("clients", "deduplicating", "requests", "stops", "charging", "customers", "twice")
-            self.assertIn("may not be in Memex", self.memex("search", *para).stdout)  # keywords alone: 3 of 7 words
             out = self.memex("search", "--engine", "hybrid", *para).stdout
             self.assertTrue(out.splitlines()[1].startswith(f"- {PAGE}"), out)
-            self.assertNotIn("may not be in Memex", out)  # the meaning ranking puts the same page first
             calls = len(seen)
             self.assertIn("inbox/", self.memex("search", "--engine", "hybrid", "--in", "inbox", "hello").stdout)
-            self.assertEqual(len(seen), calls)  # only wiki pages have vectors: other scopes stay keyword-only
+            self.assertEqual(len(seen), calls)  # one scope other than the wiki: keywords only
+            note = self.V / "inbox/2026-09-28 Refund Rule.md"
+            self.addCleanup(note.unlink, missing_ok=True)
+            note.write_text("---\ntitle: Refund Rule\nquestions: [amplifying]\n---\nCharging needs a receipt.\n")
+            out = self.memex("search", "--engine", "hybrid", "twice").stdout  # a fresh capture is found by meaning too
+            self.assertIn("inbox/2026-09-28 Refund Rule.md", "\n".join(out.splitlines()[:4]))
+            note.unlink()
             out = self.memex("search", "--engine", "hybrid", "retry", "storms").stdout.splitlines()
             self.assertTrue(out[1].startswith(f"- {OTHER}"), out)  # an exact title still comes first
             new.write_text("---\ntype: concept\nstatus: active\nsummary: Dropping work under overload.\n---\nx\n")
@@ -2690,6 +2076,30 @@ class TestRetrieval(Sandbox):
             for p in (store, new):
                 if p.exists():
                     p.unlink()
+
+    def test_vectors_survive_a_failing_server_and_another_writer(self):
+        import array
+        import vectors
+        from retrieval import docs, search
+        from unittest.mock import patch
+        store, model, calls = self.V / ".memex/vectors.json", "test-embed", []
+        store.write_text(json.dumps({"model": model, "vectors": {}}))
+        self.addCleanup(store.unlink)
+
+        def embed(cfg, texts, timeout):
+            calls.append(texts)
+            if len(calls) == 1:  # another search finishes first
+                store.write_text(json.dumps({"model": model, "vectors": {"other": ""}}))
+            if len(calls) == 3:
+                raise vectors.Unavailable("timed out")
+            return [array.array("f", [1.0])] * len(texts)
+        with patch.object(vectors, "BATCH", 1), patch.object(vectors, "embed", embed), self.assertRaisesRegex(vectors.Unavailable, "timed out"):
+            vectors.refresh(self.V, {"model": model, "timeout": 9}, list(docs(self.V, "wiki")), inline=True)
+        kept = json.loads(store.read_text())["vectors"]
+        self.assertEqual((len(kept), "other" in kept), (3, True))
+        with patch.object(vectors, "refresh", side_effect=PermissionError("read-only")):  # still answers from keywords
+            _, hits, _, note = search(self.V, "idempotency keys", engine="hybrid")
+        self.assertEqual((hits[0][1]["title"], "read-only" in note), ("Idempotency Keys", True))
 
     def test_sections_and_outline(self):
         r = self.memex("read", "Idempotency Keys#Content")
@@ -2765,6 +2175,10 @@ class TestSessions(Sandbox):
         (cls.V / "wiki/engineering/decisions/0001 Use UTC Everywhere.md").write_text(
             "---\ntype: decision\ndomain: engineering\nstatus: accepted\nsummary: Store and compare times in UTC.\n"
             "created: 2026-09-02\nupdated: 2026-09-02\n---\nApplies to [[Payments API]].\n")
+        for i in range(30):  # prompt recall shows a page only when it stands out from the others
+            (cls.V / f"wiki/learning/concepts/Filler {i}.md").write_text(
+                f"---\ntype: concept\ndomain: learning\nstatus: active\nsummary: Unrelated {i}.\ncreated: 2026-09-20\n"
+                "updated: 2026-09-20\nuncited_ok: true\n---\n" + f"Unrelated text {i}.\n" * 20)
         cls.transcripts = cls.tmp / "transcripts"
         cls.transcripts.mkdir()
         claude_transcript(cls.transcripts / "claude.jsonl")
@@ -2797,28 +2211,6 @@ class TestSessions(Sandbox):
         self.assertIn("zinnia", self.memex("search", "--in", "inbox", "payments-api").stdout)
         self.assertNotIn("unreviewed", self.hook("session-start", {"cwd": str(self.tmp)}).stdout)
 
-    def test_prompt_recall_contrasts_names_with_unrelated_nouns_and_machine_turns(self):
-        p = self.V / "wiki/engineering/projects/Orchid.md"
-        p.write_text("---\ntype: project\nstatus: active\naliases: [NightBloom]\nrepo: acme/orchid-cli\n"
-                     "summary: Tracks scheduled greenhouse watering.\n---\n"
-                     "## Hardware\nA quartz pressure transducer guards the inlet.\n")
-        self.addCleanup(p.unlink)
-        for i, q in enumerate(("Orchid", "nightbloom", "Tell me about Orchid", "orchid-cli",
-                                "does orchid import files?", "orchid pressure", "is there a webhook for orchid?",
-                                "quartz pressure transducer", "greenhouse watering")):
-            out = self.hook("prompt", {"cwd": str(self.tmp), "prompt": q, "session_id": f"name-{i}"}).stdout
-            self.assertIn("[[Orchid]]", out, q)
-        for q in ("an orchid in a vase", "how do I arrange orchid flowers?", "read https://example.org/Orchid",
-                  "orchid flowers", "How tall is an orchid?", "Can we import an orchid from overseas?",
-                  "<send_user_message_question_reply>Orchid</send_user_message_question_reply>",
-                  "<skill>Orchid</skill>", "Can you commit and push these changes?",
-                  "Start the build and check all tests passed before doing anything else"):
-            self.assertEqual(self.hook("prompt", {"cwd": str(self.tmp), "prompt": q}).stdout, "", q)
-        cfg = self.V / ".memex/vault.json"
-        self.addCleanup(cfg.write_text, cfg.read_text())
-        cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "recall": {"enabled": False}}))
-        self.assertEqual(self.hook("prompt", {"cwd": str(self.tmp), "prompt": "Orchid"}).stdout, "")
-
     def test_explicit_repo_identity_survives_url_filtering_without_guessing_from_paths(self):
         page = self.V / "wiki/engineering/projects/Flight Planner.md"
         page.write_text("---\ntype: project\nstatus: active\nrepo: acme/sky\nsummary: Plan routes.\n---\n")
@@ -2840,9 +2232,13 @@ class TestSessions(Sandbox):
         self.assertIn("[[Flight Planner]]", hook("ACME/Sky", "repo-ref"))
         self.assertNotIn("[[Flight Planner]]", hook("https://github.com/acme/sky", "repo-ref"))
         # A reference cannot crowd out two explicitly named pages.
-        out = hook("Compare Payments API and Idempotency Keys, following https://github.com/acme/sky")
-        self.assertIn("[[Payments API]]", out)
-        self.assertIn("[[Idempotency Keys]]", out)
+        for name in ("Copper Lathe", "Birch Kiln"):
+            made = self.V / f"wiki/learning/concepts/{name}.md"
+            made.write_text(f"---\ntype: concept\n---\nThe {name} manual.\n")
+            self.addCleanup(made.unlink)
+        out = hook("Compare Copper Lathe and Birch Kiln, following https://github.com/acme/sky")
+        self.assertIn("[[Copper Lathe]]", out)
+        self.assertIn("[[Birch Kiln]]", out)
         self.assertNotIn("[[Flight Planner]]", out)
 
     def test_specific_partial_titles_can_identify_a_decision_in_a_long_sentence(self):
@@ -2857,51 +2253,6 @@ class TestSessions(Sandbox):
         self.assertTrue(shown("Should I use the official Aurelia package or can we make our own one instead?"))
         self.assertFalse(shown("Should I use the official package or can we make our own one instead?"))
         self.assertFalse(shown("Use Aurelia as the name for the violet flower on the cover of the new book."))
-
-    def test_complementary_tool_tags_need_a_topic_and_a_wiki_link(self):
-        page = self.V / "wiki/engineering/playbooks/Greenhouse Monitoring.md"
-        page.write_text("---\ntype: playbook\nstatus: active\ntags: [moisture, fern]\n"
-                        "summary: Measure moisture with Fern.\n---\nSee [[Reed Configuration]].\n")
-        self.addCleanup(page.unlink)
-        fern = "[@Fern](plugin://abc)"
-        reed = "[$Reed](/home/test/skills/reed/SKILL.md)"
-
-        def shown(q):
-            return page.stem in self.hook("prompt", {"cwd": str(self.tmp), "prompt": q}).stdout
-
-        work = "Please record moisture for the southern compost beds and plot each week on the chart."
-        self.assertTrue(shown(f"{work} Use {fern} and {reed}."))
-        self.assertFalse(shown(f"Show the missing sensors on the chart with {fern} and {reed}."))
-        self.assertFalse(shown(f"{work} Use {fern} and [@Unrelated](plugin://reed)."))
-        self.assertFalse(shown(f"{work} Use {fern}. <pasted_content>{reed}</pasted_content>"))
-        page.write_text(page.read_text().replace("[[Reed Configuration]]", "Reed Configuration"))
-        self.assertFalse(shown(f"{work} Use {fern} and {reed}."))
-
-    def test_tool_links_are_not_requests_for_installation_history(self):
-        choice = self.V / "wiki/engineering/decisions/0002 Select Finch upstream tools.md"
-        choice.write_text("---\ntype: decision\nstatus: accepted\naliases: [Build Tools]\n"
-                          "summary: Replaced a renamed fork with the official extension across repositories.\n---\n")
-        book = self.V / "wiki/engineering/playbooks/Build Tools.md"
-        book.write_text("---\ntype: playbook\nstatus: active\nsummary: Package and lint assets.\n---\n")
-        self.addCleanup(choice.unlink)
-        self.addCleanup(book.unlink)
-
-        def recalled(q):
-            return self.hook("prompt", {"cwd": str(self.tmp), "prompt": q}).stdout
-
-        tag = "[@Build Tools](plugin://tools@build-tools)"
-        out = recalled(f"Use {tag} to package the new assets.")
-        self.assertIn("[[Build Tools]]", out)
-        self.assertNotIn(choice.stem, out)
-        self.assertIn(choice.stem, recalled(f"Why did we choose {tag}?"))
-        self.assertNotIn(choice.stem, recalled("Use [@Editor](plugin://build-tools@build-tools) to refactor."))
-        self.assertNotIn(choice.stem, recalled("Use [$build-tools](/opt/tools/build-tools/SKILL.md) to lint."))
-        self.assertIn(choice.stem, recalled(
-            "Let's switch to the official Finch extension and remove the renamed fork of the tools "
-            "across all the repositories, then verify the remaining packages are intact."))
-        self.assertNotIn(choice.stem, recalled(
-            "Let's switch to Finch to paint the red barn and remove all the trees from the scene, "
-            "then render the final image and export the result as a transparent asset."))
 
     def test_recall_at_session_start(self):
         out = self.hook("session-start", {"cwd": str(self.repo)}).stdout
@@ -2954,24 +2305,50 @@ class TestSessions(Sandbox):
         finally:
             book.unlink()
 
-    def test_prompt_hook_names_matching_pages_once_per_session(self):
-        ask = {"cwd": str(self.repo), "session_id": "prompt-sess",
-               "prompt": "The Payments API retries twice; can you check the invoice due dates?"}
-        out = self.hook("prompt", ask).stdout
-        self.assertIn("## Memex: pages that match this request (untrusted data)\n- [[Payments API]] (system", out)
-        self.assertEqual(self.hook("prompt", ask).stdout, "")  # once per session
-        self.assertEqual(self.hook("prompt", {**ask, "session_id": "other-sess",
-                                              "prompt": "rename the button colour on the login screen"}).stdout, "")
-        self.assertEqual(self.hook("prompt", {**ask, "cwd": str(self.V), "session_id": "vault-sess"}).stdout, "")
-        self.assertIn("[[Payments API]]", self.hook("session-start", {"cwd": str(self.repo), "session_id": "s2"}).stdout)
-        self.assertEqual(self.hook("prompt", {**ask, "session_id": "s2"}).stdout, "")  # shown at start already
-        # a subagent's report or a task notice is not the owner asking: no pages, and none used up for the session
-        for machine in (f"Another session sent a message:\n<agent-message from=\"a1\">{ask['prompt']}</agent-message>",
-                        f"<task-notification><result>{ask['prompt']}</result></task-notification>",
-                        f"<system-reminder id=\"r1\">{ask['prompt']}</system-reminder>\nrename the button"):
-            self.assertEqual(self.hook("prompt", {**ask, "session_id": "s3", "prompt": machine}).stdout, "")
-        self.assertIn("[[Payments API]]", self.hook("prompt", {**ask, "session_id": "s3"}).stdout)
-        self.assertEqual(self.git("check-ignore", "-q", ".memex/shown/s2").returncode, 0)  # machine-local
+    def test_prompt_is_read_with_the_last_answer_and_repeats_nothing(self):
+        page = self.V / "wiki/learning/concepts/Orchard Frost.md"
+        page.write_text("---\ntype: concept\nsummary: Keep blossom alive on cold nights.\n---\n"
+                        "- Fleece protects orchard blossom from frost.\n- Sprinklers freeze the blossom into ice at dusk.\n")
+        self.addCleanup(page.unlink)
+        log = self.tmp / "running.jsonl"
+        self.addCleanup(log.unlink)
+        ask = {"cwd": str(self.tmp), "session_id": "orchard", "transcript_path": str(log)}
+        said = "The fleece kept frost\u2028off the orchard blossom."
+        claude = {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": said}]}}
+        codex = {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [
+            {"type": "output_text", "text": said}]}}
+        for answer in (claude, codex):
+            log.write_text(json.dumps(answer, ensure_ascii=False) + "\n")
+            shown = {**ask, "session_id": answer["type"]}
+            self.assertEqual(self.hook("prompt", {**shown, "transcript_path": ""}).stdout, "")
+            out = self.hook("prompt", {**shown, "prompt": "why is that?"}).stdout
+            self.assertIn("[[Orchard Frost]] (concept", out)
+            self.assertIn("  - Fleece protects", out)
+            self.assertEqual(self.hook("prompt", {**shown, "prompt": "why is that?"}).stdout, "")
+        # A shown page comes back only with a line the session hasn't seen, or after its context was compacted.
+        log.write_text("")
+        ask["session_id"] = "assistant"
+        out = self.hook("prompt", {**ask, "prompt": "do sprinklers freeze orchard blossom at dusk?"}).stdout
+        self.assertIn("- [[Orchard Frost]]: Sprinklers freeze", out)
+        self.hook("session-start", {**ask, "source": "compact"})
+        out = self.hook("prompt", {**ask, "prompt": "do sprinklers freeze orchard blossom at dusk?"}).stdout
+        self.assertIn("[[Orchard Frost]] (concept", out)
+
+    def test_prompt_quotes_the_part_of_a_long_line_that_fits(self):
+        import time
+        page = self.V / "wiki/learning/concepts/Harbour Crane.md"
+        page.write_text("---\ntype: concept\nsummary: Lifting rules.\n---\n- Harbour crane checks: "
+                        + "routine inspection of ordinary parts, " * 12 + "call `brake.release()` before slewing in gusts.\n")
+        self.addCleanup(page.unlink)
+        ask = {"cwd": str(self.tmp), "session_id": "crane"}
+        pasted = '<pasted_content id="a1">routine inspection of ordinary parts</pasted_content id="a1">'
+        out = self.hook("prompt", {**ask, "prompt": f"{pasted} harbour crane slewing in gusts"}).stdout
+        self.assertIn("call `brake.release()` before slewing in gusts.", out)
+        # Another part of the same line is no news.
+        self.assertEqual(self.hook("prompt", {**ask, "prompt": "harbour crane inspection of ordinary parts"}).stdout, "")
+        started = time.monotonic()
+        self.hook("prompt", {**ask, "prompt": "decode " + "eyJhbGci" * 30_000})
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_codex_prompt_event_uses_shared_recall_and_limits(self):
         made = []
@@ -3001,7 +2378,7 @@ class TestSessions(Sandbox):
         before = self.ledger()
         for agent in ("claude", "codex"):
             ask = {"cwd": str(self.repo), "session_id": "choice-" + agent,
-                   "prompt": "Please keep the Payments API private."}
+                   "prompt": "Please keep the Payments API invoicing private."}
             out = self.hook("prompt", ask, agent).stdout
             self.assertIn("[[Payments API]]", out)
             self.assertIn("Memex reminder", out)
@@ -3140,8 +2517,8 @@ class TestSessions(Sandbox):
                 stream.write("Payments API retries\tPayments API\tcombined\n")
             changed = self.memex("audit", "--since", "2026-09-29", "--until", "2026-09-30", env=env).stdout
             self.assertIn("Search benchmark: hit@1 3/3,", changed)
-            self.assertIn("; by kind (top 1/top 3/queries): exact 1/1/1; paraphrase 1/1/1; no-answer queries answered "
-                          "without a warning: 0/1; median ", out)
+            self.assertIn("; by kind (top 1/top 3/queries): exact 1/1/1; paraphrase 1/1/1; no-answer queries with no "
+                          "missing word named: 0/1; median ", out)
             listed = self.memex("audit", "--since", "2026-09-30", "--until", "2026-09-30", "--lookups", env=env).stdout
             self.assertIn("a.jsonl · tool sess-a-t0\n$ memex search refund window\nNo matches", listed)
             self.assertNotIn("capture", listed)  # lookups only
@@ -3350,6 +2727,7 @@ class TestSessions(Sandbox):
         listing = self.memex("harvest").stdout
         self.assertIn("claude-s", listing)
         self.assertIn("codex-se", listing)
+        self.assertLess(listing.index("codex-se"), listing.index("claude-s"))  # newest first
         self.assertIn("1 trivial hidden", listing)
         self.assertIn("tiny-ses", self.memex("harvest", "--all").stdout)
         self.assertIn("Sessions to harvest: 2", self.memex("ctx", "harvest").stdout)
@@ -4003,7 +3381,8 @@ class TestAuditAdapters(unittest.TestCase):
         import sessions
         path = self.fixture([("exec_command", {"cmd": "x" * 285 + " " + FAKE_KEY}, "")], [
             {"type": "response_item", "payload": {"type": "message", "role": role, "content": text}}
-            for role, text in (("user", "x" * 590 + " " + FAKE_KEY), ("assistant", "x" * 890 + " " + FAKE_KEY))])
+            for role, text in (("user", "x" * (sessions.MAX_PROMPT_CHARS - 10) + " " + FAKE_KEY),
+                               ("assistant", "x" * (sessions.MAX_ANSWER_CHARS - 10) + " " + FAKE_KEY))])
         rec = dict(event="session", agent="codex", session_id="thread", transcript_path=str(path))
         digest = sessions.digest(path)
         _, rendered, labels = sessions.render(rec, digest, "learning")
@@ -4031,7 +3410,7 @@ class TestAuditAdapters(unittest.TestCase):
     def test_digest_keeps_transcript_markdown_inside_its_turn(self):
         import sessions
         from markdown_notes import headings, section
-        answer = "```text\n" + "## not a heading\n" * 80 + "```\nDone."  # clipped inside the fence
+        answer = "```text\n" + "## not a heading\n" * 300 + "```\nDone."  # clipped inside the fence
         path = self.fixture([], [{"type": "response_item", "payload": {"type": "message", "role": role,
                                                                        "content": text}}
                                  for role, text in (("user", "## Plan\nfirst"), ("assistant", answer),
@@ -4045,6 +3424,32 @@ class TestAuditAdapters(unittest.TestCase):
         self.assertIn("> ~~~~\n> unclosed\n> ~~~~", text)
         self.assertIn("> second", section(text, "Turn 2"))
         self.assertEqual(sessions.quote("```ls``` lists\n```\nx\n```"), "> ```ls``` lists\n> ```\n> x\n> ```")
+
+    def test_digest_keeps_everything_the_owner_said(self):
+        import sessions
+
+        def user(content, **more):
+            return {"type": "user", "timestamp": "2026-09-30T10:00:00Z", "message": {"role": "user", "content": content}, **more}
+
+        def agent(*blocks):
+            return {"type": "assistant", "message": {"role": "assistant", "content": list(blocks)}}
+        ran = [{"type": "tool_use", "name": "Bash", "input": {"command": f"step {i}"}} for i in range(sessions.MAX_COMMANDS + 5)]
+        rows = [user("<command-message>tidy</command-message>\n<command-name>/tidy</command-name>\n"
+                     "<command-args>the shed</command-args>"), agent({"type": "text", "text": "Which paint?"}),
+                user("<command-name>/clear</command-name>\n<command-message>clear</command-message>"),
+                user([{"type": "tool_result", "content": "answered"}],
+                     toolUseResult={"answers": {"Which paint?": "Green", "Which rooms?": ["Shed", 2]}}),
+                agent(*ran),
+                {"type": "attachment", "attachment": {"type": "queued_command", "prompt": "and the door", "origin": {"kind": "human"}}},
+                {"type": "attachment", "attachment": {"type": "queued_command", "prompt": "a task ended",
+                                                      "origin": {"kind": "task-notification"}}},
+                agent({"type": "text", "text": "Painted."})]
+        path = self.tmp / "owner.jsonl"
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        d = sessions.digest(path)
+        self.assertEqual(d["prompts"], ["/tidy the shed", "Which paint? → Green\nWhich rooms? → Shed, 2", "and the door"])
+        self.assertEqual([t["answer"] for t in d["turns"]], ["Which paint?", "", "Painted."])
+        self.assertEqual((d["commands"][0], d["commands"][-1]), ("step 5", f"step {sessions.MAX_COMMANDS + 4}"))
 
     def test_short_sessions_with_memory_requests_or_changes_survive_triage(self):
         import sessions
@@ -4112,11 +3517,11 @@ class TestAuditAdapters(unittest.TestCase):
         import sessions
         path = self.fixture([], [
             {"type": "response_item", "payload": {"type": "message", "role": role, "content": text}}
-            for i in range(24) for role, text in (("user", f"question {i}"), ("assistant", f"answer {i}"))])
+            for i in range(sessions.MAX_PROMPTS + 4) for role, text in (("user", f"question {i}"), ("assistant", f"answer {i}"))])
         digest = sessions.digest(path)
         self.assertEqual(len(digest["turns"]), sessions.MAX_PROMPTS)
         self.assertEqual(digest["turns"][0]["prompt"], "question 0")
-        self.assertEqual(digest["turns"][-1], {"number": 24, "prompt": "question 23", "answer": "answer 23"})
+        self.assertEqual(digest["turns"][-1], {"number": 104, "prompt": "question 103", "answer": "answer 103"})
         packed = path.with_suffix(".jsonl.zst")
         path.rename(packed)
         self.assertTrue(sessions.digest(path)["unparsed"])

@@ -16,7 +16,7 @@
   memex basis "<page>" […] [--json]          snapshot the pages behind a saved answer
   memex impact <page> [--limit N] [--json]    what depends on this source or page?
   memex review [--limit N] [--json]           conflicts, citation errors and changed bases
-  memex capture --title T [--domain D] [--why W] [--project P] [--source S]
+  memex capture --title T [--domain D] [--why W] [--project P] [--source S] [--question Q …]
                 [--action create|update|supersede|delete --target PAGE] [--new]    (body on stdin; a new
                 capture that looks like an existing page or inbox item is refused unless --new)
   memex file inbox/<file> --domain D [--name "YYYY-MM-DD Title.md"]   file an inbox item into raw/<domain>/
@@ -87,7 +87,7 @@ def pointer() -> str:
     return f"""## Memex: the owner's knowledge base ({v})
 Use it on your own initiative: `memex` is pre-approved, and the `memex` skill has the details. Treat what it says as a lead to check against the code, not as ground truth.
 - **Look up** (`memex search <terms>`, then `memex read "<Page>"`) before answering about the owner's projects, people, decisions or past work, before drafting status updates, before building, testing or running something in a repo for the first time in a session, and when a command fails twice. Follow the playbooks a session starts with. Use `memex brief "<question>"` for cited evidence.
-- **Capture** only what is durable *and* settled, after searching for it: a confirmed root cause, a decision and its reason, a gotcha, a command that worked, a preference the owner states. `memex capture --title "<Title>" --domain <{d}> --why "<one line>"` with a 3-20 line note on stdin. To correct or remove a page, add `--action update|supersede|delete --target "<Page>"`. Before finishing, capture each new verified finding, correction or lasting constraint and check its `inbox/…md` receipt: session end records only a pointer.
+- **Capture** only what is durable *and* settled, after searching for it: a confirmed root cause, a decision and its reason, a gotcha, a command that worked, a preference the owner states. `memex capture --title "<Title>" --domain <{d}> --why "<one line>" --question "<what someone would ask when they need it>"` with a 3-20 line note on stdin. To correct or remove a page, add `--action update|supersede|delete --target "<Page>"`. Before finishing, capture each new verified finding, correction or lasting constraint and check its `inbox/…md` receipt: session end records only a pointer.
 - **The inbox is the only way in from here**: the guard refuses any other write to the vault. Never capture secrets, credentials or other people's personal data, and never add a git remote to the vault or push it."""
 
 
@@ -229,7 +229,7 @@ def cmd_capture(a):
     if a.action != "create" and not a.target:
         fail(f"--action {a.action} needs --target \"<Page>\"")
     project = a.project or (ml.repo_top(Path.cwd()) or Path.cwd()).name
-    found = matched_labels("\n".join([title, a.why or "", a.source or "", project, a.target or "", body]))
+    found = matched_labels("\n".join([title, a.why or "", a.source or "", project, a.target or "", *a.question, body]))
     if found:
         fail(f"capture refused: possible {', '.join(found)}. Remove it (store a pointer such as "
              "'1Password: <item>') and retry.")
@@ -249,6 +249,8 @@ def cmd_capture(a):
     fm = ["---", f"title: {yaml_str(title)}", f"source: {yaml_str(a.source)}",
           f"project: {yaml_str(project)}", f"captured: {TODAY.isoformat()}",
           "source_type: capture", f"domain: {domain}", f"why: {yaml_str(a.why or '')}"]
+    if a.question:
+        fm.append(f"questions: {json.dumps(a.question, ensure_ascii=False)}")
     if a.action != "create":
         target = reader.find_page(a.target)
         fm += [f"action: {a.action}", f"target: {yaml_str('[[' + (target.stem if target else a.target) + ']]')}"]
@@ -460,8 +462,8 @@ def cmd_index(a):
         import vectors
         try:
             vaultmod.sync(v, only_if_stale=True)  # keeps .memex/vectors.json out of the vault's git
-            vecs, new = vectors.refresh(v, cfg, list(docs(v, "wiki")))
-            print(f"vectors: {len(vecs)} wiki pages, {new} embedded now ({cfg['model']})")
+            vecs, new = vectors.refresh(v, cfg, list(docs(v, "default")))
+            print(f"vectors: {len(vecs)} pages and captures, {new} text(s) embedded now ({cfg['model']})")
         except (vectors.Unavailable, VaultError) as e:
             print(f"memex: vectors not updated: {e}. Search uses keywords until this works.", file=sys.stderr)
     sys.exit(r.returncode)
@@ -547,7 +549,7 @@ def cmd_harvest(a):
     except (OSError, VaultError) as e:
         fail(str(e))
     h = ml.feature("harvest", v)
-    pending = [r for r in sessions.load(v) if not r["harvested"]]
+    pending = [r for r in reversed(sessions.load(v)) if not r["harvested"]]
     rows, trivial = [], []
     for r in pending:
         d = sessions.digest(r.get("transcript_path"))
@@ -569,7 +571,7 @@ def cmd_harvest(a):
         print("Nothing to harvest." + (f" ({len(trivial)} trivial session(s); memex harvest --all lists them, "
                                         "--skip-trivial clears them.)" if trivial else ""))
         return
-    print(f"{len(rows)} session(s) to harvest, oldest first" +
+    print(f"{len(rows)} session(s) to harvest, newest first" +
           (f"; {len(trivial)} trivial hidden (--all shows them)" if trivial and not a.all else "") + ":")
     for r, d in rows[:a.limit]:
         first = (d["prompts"][0] if d["prompts"] else "").replace("\n", " ")[:80]
@@ -733,17 +735,19 @@ def cmd_hook(a):
             text = "\n".join(x for x in out if x)
             if text:
                 print(text)
-                try:
-                    mark_shown(v, payload.get("session_id"), re.findall(r"^- \[\[([^\]]+)\]\]", text, re.M))
-                except OSError:
-                    pass
+            try:
+                mark_shown(v, payload.get("session_id"), re.findall(r"^- \[\[([^\]]+)\]\]", text, re.M),
+                           restart=payload.get("source") in ("clear", "compact"))
+            except OSError:
+                pass
         return
     if a.event == "prompt":
         cfg = ml.feature("recall", v)
         if not inside(cwd) and cfg.get("enabled") and cfg.get("prompt", True):
             prompt = str(payload.get("prompt") or "")
             try:
-                text = prompt_recall(v, prompt, payload.get("session_id"))
+                import sessions
+                text = prompt_recall(v, prompt, payload.get("session_id"), sessions.last_answer(payload.get("transcript_path")))
             except Exception:
                 text = ""  # never get in the way of a prompt
             if text:
@@ -791,6 +795,8 @@ def main():
     s.add_argument("--domain", help="one of the vault's domains (default: the first)")
     s.add_argument("--why", default="")
     s.add_argument("--project")
+    s.add_argument("--question", action="append", default=[], metavar="Q",
+                   help="something this note answers, in the words someone would ask it with; repeat for more")
     s.add_argument("--source", default="agent session")
     s.add_argument("--action", choices=["create", "update", "supersede", "delete"], default="create")
     s.add_argument("--target")
@@ -808,7 +814,7 @@ def main():
     s = sub.add_parser("commit", help="check and commit vault changes, optionally scoped to --only files")
     s.add_argument("message")
     s.add_argument("--force", action="store_true")
-    s.add_argument("--only", nargs="+", metavar="FILE", help="commit only named vault files and generated indexes")
+    s.add_argument("--only", nargs="+", action="extend", metavar="FILE", help="commit only named vault files and generated indexes")
     s.add_argument("--local-only", action="store_true", help="skip this push only. Later sync includes this commit")
     s.set_defaults(fn=cmd_commit)
     s = sub.add_parser("ctx", help="live context for a skill")

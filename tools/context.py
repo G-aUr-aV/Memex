@@ -96,7 +96,7 @@ def harvest(limit=15):
     import sessions
     from memexlib import feature
     minimum = int(feature("harvest", ROOT)["min_tool_calls"])
-    pending = [r for r in sessions.load(ROOT) if not r["harvested"]]
+    pending = [r for r in reversed(sessions.load(ROOT)) if not r["harvested"]]  # newest first
     rows = [(r, sessions.digest(r.get("transcript_path"))) for r in pending]
     real = [(r, d) for r, d in rows if sessions.worthwhile(d, minimum)]
     print(f"Sessions to harvest: {len(real)} (plus {len(rows) - len(real)} trivial or missing)" if rows
@@ -111,6 +111,14 @@ def harvest(limit=15):
     if unparsed:
         print(f"WARNING: {unparsed} of these are in a transcript format Memex doesn't recognize (UNPARSED); "
               "tell the owner and leave them for a framework update.")
+
+
+def unquestioned(limit=10):
+    """Compiled pages that don't store the questions they answer yet, for the inbox run to add."""
+    from retrieval import RETIRED, docs, is_source
+    pages = sorted(f"- {d['path']}" for d in docs(ROOT, "wiki") if d["fm"].get("type") and not is_source(d)
+                   and not d["fm"].get("questions") and d["fm"].get("status") not in RETIRED)
+    print(f"Pages without questions, {min(limit, len(pages))} of {len(pages)}:", *pages[:limit] or ["- none"], sep="\n")
 
 
 def repo_paths():
@@ -190,6 +198,8 @@ def main():
     elif what == "auto-inbox":
         inbox(limit=1000, ages=True)
         pending_changes()
+        harvest(limit=4)
+        unquestioned()
     elif what == "lint":
         last = log_entries(op="lint", last=3)
         print("Last lints:", *(last or ["never"]), sep="\n- ")

@@ -416,7 +416,7 @@ def benchmark_lines(b, trend=lambda key: "", skipped=()):
     def bench_line(e):
         kinds = "; ".join(f"{k} {h1}/{h3}/{n}" for k, (h1, h3, n) in sorted(e["kinds"].items()))
         return ((f"; by kind (top 1/top 3/queries): {kinds}" if len(e["kinds"]) > 1 else "")
-                + (f"; no-answer queries answered without a warning: {e['false_positives']}/{e['no_answer']}"
+                + (f"; no-answer queries with no missing word named: {e['false_positives']}/{e['no_answer']}"
                    if e["no_answer"] else "")
                 + f"; median {e['median_ms']} ms, p95 {e['p95_ms']} ms"
                 + (f"; misses: {'; '.join(e['misses'][:5])}" if e["misses"] else ""))
@@ -427,7 +427,7 @@ def benchmark_lines(b, trend=lambda key: "", skipped=()):
         out.append(f"- Briefs: hit@1 {br['hit1']}/{b['queries']}, hit@3 {br['hit3']}/{b['queries']}, "
                    f"expected page with a candidate source line {br['traced']}/{b['queries']} "
                    "(support requires human review)"
-                   + (f", unexpected claims on {br['unexpected_claims']}/{b['no_answer']} no-answer queries"
+                   + (f", no missing word named on {br['unexpected_claims']}/{b['no_answer']} no-answer queries"
                       if b["no_answer"] else ""))
         if b.get("evidence"):
             ev = b["evidence"]
@@ -438,7 +438,7 @@ def benchmark_lines(b, trend=lambda key: "", skipped=()):
         out.append(f"- Prompt recall (fresh session): hit@1 {pr['hit1']}/{pr['queries']}, "
                    f"hit@2 {pr['hit2']}/{pr['queries']}, unwanted suggestions on "
                    f"{pr['unwanted']}/{pr['quiet']} quiet cases.")
-        out.append(f"- Keyword search flagged {b['weak_on_known']}/{b['queries']} known questions as weak.")
+        out.append(f"- Search named a missing word on {b['weak_on_known']}/{b['queries']} known questions.")
         hy = b.get("hybrid")
         if hy and hy.get("unavailable"):
             out.append(f"- Hybrid search, same queries: not run ({hy['unavailable']})")

@@ -330,7 +330,7 @@ def parse_scalar(v: str):
         for ch in inner:
             if q:
                 buf += ch
-                if ch == q:
+                if ch == q and not re.search(r'(?<!\\)(\\\\)*\\"$', buf):  # an escaped quote doesn't close
                     q = None
                 continue
             if ch in "\"'":

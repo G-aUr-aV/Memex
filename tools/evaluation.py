@@ -78,7 +78,7 @@ def engine(v, rows, name, grades, corpus, *, blind=False, firsts=None):
     if name == "hybrid":
         import vectors
         try:
-            vecs, _ = vectors.refresh(v, ml.feature("search", v), corpus, inline=retrieval.INLINE_STALE, persist=False)
+            vecs, _ = vectors.refresh(v, ml.feature("search", v), corpus, inline=True, persist=False)
         except vectors.Unavailable as e:
             return {"unavailable": str(e)}
     hit1 = hit3 = false_pos = warned = 0
@@ -87,7 +87,7 @@ def engine(v, rows, name, grades, corpus, *, blind=False, firsts=None):
         start = time.perf_counter()
         terms, hits, _, fallback = retrieval.search(v, case.query, "default", name, corpus=corpus, vecs=vecs)
         hits, _ = retrieval.fold_covered(hits)
-        weak = retrieval.weak(terms, hits, case.query, warning=True)
+        weak = not hits or bool(retrieval.missing(terms, corpus, case.query))
         took.append(time.perf_counter() - start)
         if fallback:
             return {"unavailable": fallback}
@@ -151,11 +151,12 @@ def bench(v: Path, benchmark_only=False, suite=None, hybrid=False, holdout=None,
     wiki = Wiki(v)
     index = recall.prompt_pages(v)
     for case, grade, first in zip(rows, grades, firsts):
-        pages = brief(wiki, case.query, 3)["pages"]
+        answer = brief(wiki, case.query, 3)
+        pages = answer["pages"]
         if pages:
             first["brief1"] = pages[0]["path"]
         if case.page == "-":
-            grade["abstained"] = not any(p["claims"] for p in pages)
+            grade["abstained"] = bool(answer["missing"]) or not any(p["claims"] for p in pages)
         else:
             page = next((p for p in pages if Path(p["path"]).stem == case.page), None)
             grade.update(brief1=bool(page and page is pages[0]), brief3=bool(page),
