@@ -4,6 +4,7 @@ domain: personal
 status: seed   # seed|exploring|active|parked|done
 summary: 
 aliases: []
+questions: []
 tags: []
 sources: []
 confidence: medium

@@ -4,6 +4,7 @@ domain: personal
 status: active
 summary: 
 aliases: []
+questions: []
 tags: []
 sources: []
 confidence: medium

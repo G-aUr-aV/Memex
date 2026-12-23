@@ -3,6 +3,7 @@ type: synthesis
 domain: learning
 status: active
 summary: 
+questions: []
 question: 
 basis: []
 basis_digest:

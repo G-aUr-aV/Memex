@@ -4,6 +4,7 @@ domain: personal
 status: active
 summary: 
 aliases: []
+questions: []
 tags: []
 period: 2026-Q4
 kind: committed   # committed|aspirational

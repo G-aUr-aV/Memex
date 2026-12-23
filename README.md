@@ -16,9 +16,9 @@ memex impact "Payment Retries"
 memex review
 ```
 
-A brief pairs up to two statements per page with candidate lines from the cited raw or journal section. For a release question, include the project and version. Search previews and briefs check version numbers as a whole, so 4.1 and 4.10 stay distinct. Open a line to see its neighbors. Impact follows actual citations and declared dependencies. Review flags conflicts, broken evidence and saved answers whose inputs changed. These commands work offline and accept no instructions from source text.
+A brief shows up to two cited statements from the best page and one from each other page, each with the closest line of its source. For a release question, include the project and version. Version numbers are read as a whole, so 4.1 and 4.10 stay distinct. Open a line to see its neighbors. Impact follows actual citations and declared dependencies. Review flags conflicts, broken evidence and saved answers whose inputs changed. These commands work offline and accept no instructions from source text.
 
-For longer questions, a cited sentence can establish a partial match even when the wording differs. Search keeps its warning when multiple pages qualify this way. Inbox captures remain searchable but cannot supply a missing qualifier for a leading wiki result. A brief shows the recovered statement only when the displayed source also matches. Check missing terms and read the surrounding lines before drawing conclusions.
+Search and briefs show the closest pages, even when none of them has the answer. Keyword search needs a shared word, and hybrid search also finds pages by meaning. Both name the question's words that no page has, such as `Not on any page: ingress, certificate`. That list ignores endings, so a page about `encryption` covers `encrypts`. Read the lines before you draw a conclusion.
 
 **Inside an agent**, use `/ask` to investigate, then `/save` when an answer deserves a permanent page. The saved answer carries a snapshot of its inputs. Its sources stay readable even if you stop using Memex. See [how the retrieval design was chosen](docs/Design%20Rationale.md#what-we-borrowed-and-what-we-left-out).
 
@@ -44,7 +44,7 @@ flowchart LR
 
 - **The framework never holds knowledge.** `.gitignore`, its pre-commit hook and CI refuse knowledge folders, vault files and embedded repos.
 - **The vault stays on your machine unless you say otherwise.** It has no remote, and its pre-push hook refuses every push. If you attach one private repo, it syncs there and nowhere else: public repos are refused, only `memex push` can push, and outgoing changes are scanned for secrets. Every commit is made as `Memex Agent <memex-agent@localhost>`, whatever your global git identity is.
-- **Memory runs on hooks, not good intentions.** When an agent starts work in one of your repos, it's told what Memex knows about that repo. When the session ends, it's recorded, and `/harvest` (run by `/close`) turns the durable parts into cited pages.
+- **Memory runs on hooks, not good intentions.** When an agent starts work in one of your repos, it's told what Memex knows about that repo. Each prompt brings the pages it is clearly about. When the session ends, it's recorded, and `/harvest` (run by `/close` and `/auto-inbox`) turns the durable parts into cited pages.
 - **Improve once, use everywhere.** Change the framework, `git pull` it on your other machines, and each vault re-renders its rules at the next session. Rules for one vault only go in its `.memex/local.md`.
 
 ## Quick start
@@ -223,7 +223,7 @@ sequenceDiagram
   A->>A: works: reads, edits, runs tests, commits
   A->>M: SessionEnd hook
   M->>V: one line in .memex/sessions.jsonl (no model call)
-  Note over V: later, /harvest (run by /close)
+  Note over V: later, /harvest (run by /close and /auto-inbox)
   V->>V: verbatim digest filed in raw/, durable parts cited into wiki pages
 ```
 
@@ -234,17 +234,19 @@ sequenceDiagram
 - **Session ledger at session end**:
   - records which session ran where, without a model call and in well under a second;
   - skips vault sessions and the folders listed in `harvest.exclude`.
-- **Recall on each prompt**: the same `UserPromptSubmit` handler in Claude Code and Codex offers up to
-  two relevant compiled pages and suppresses pages already shown in that session. It can recognize
-  a repository by its full handle or root link. A subagent's report gets no suggestions. Codex requires review
-  of new hook definitions in `/hooks`. Setup preserves that trust boundary.
+- **Recall on each prompt** (`UserPromptSubmit` in Claude Code and Codex):
+  - reads the prompt together with the agent's last answer, so "why is that?" has a subject;
+  - offers up to two compiled pages they are clearly about, each with the line that fits best;
+  - shows a page's summary once per session, and later only lines it hasn't shown. After `/clear` or a compaction it starts afresh;
+  - can recognize a repository by its full handle or root link, and gives a subagent's report no suggestions;
+  - needs a review of new hook definitions in Codex's `/hooks`. Setup preserves that trust boundary.
 - **Decisions during work.** A brief, direct choice or standing constraint can prompt the agent to check for a missing fact even after it has seen the project page. Routine switches between branches or topics stay quiet. The reminder is fixed text. It neither copies the prompt nor saves a note. It respects disabled prompts, disabled harvest and excluded folders.
-- **Capture while the evidence is available.** Before finishing, the agent checks each settled topic for a decision, correction or lasting constraint. It searches first and adds only the missing detail. A successful `memex capture` prints an inbox path. The default project follows the Git root even from a subfolder.
-- **`/harvest`** reviews the ledger later. Digests keep the initial goal and the most recent turns, with redaction before clipping. Only a single-turn session with receipts for every detected capture qualifies for `--skip-captured`. A resumed thread returns to the queue. IDs expand as needed to distinguish sessions started together.
+- **Capture while the evidence is available.** Before finishing, the agent checks each settled topic for a decision, correction or lasting constraint. It searches first and adds only the missing detail. `--question` stores a question the note answers, in the words someone would ask it with. Search matches it. A successful `memex capture` prints an inbox path. The default project follows the Git root even from a subfolder.
+- **`/harvest`** reviews the ledger later, newest sessions first. Scheduled `/auto-inbox` runs take up to four sessions each. A digest keeps the first prompt and the latest 99 turns, with redaction before clipping. Only a single-turn session with receipts for every detected capture qualifies for `--skip-captured`. A resumed thread returns to the queue. IDs expand as needed to distinguish sessions started together.
 
 ### Measure memory on your own work
 
-Search ranks the subject of a question and preserves exact titles and aliases. Current answers and prompt suggestions ignore wiki Timeline sections. Include “timeline” or “history” in a keyword search to find old entries.
+Search ignores function words and puts exact titles and aliases first. Current answers and prompt suggestions ignore wiki Timeline sections. Include “timeline” or “history” in a keyword search to find old entries.
 
 `memex audit --days 14` follows interactive sessions from automatic suggestions to later reads, capture attempts, receipts, raw files and compiled pages. It flags unconfirmed writes and turns with decision wording but no receipt. Check later coverage before treating a lead as a missed save. A link alone cannot tell you whether the page helped. Reports include parsing limits. Compressed Codex sessions need Python with `compression.zstd` (3.14+).
 
@@ -265,12 +267,12 @@ The summary separates gains, first-place shifts and lost coverage. On an unchang
 
 Settings live in `.memex/vault.json` (`recall`, `harvest`, `backup`, `search`).
 
-**Hybrid search (optional).** `memex search` ranks by keywords (BM25). It can also rank by meaning and fuse the two scores (80% meaning, 20% keywords, each scaled to the query's best), so a paraphrase finds a page that shares none of its words. `memex brief` ranks the same way. The embeddings come from a model on this machine through [Ollama](https://ollama.com); the URL must be `localhost`, so no page text or query leaves it.
-1. `ollama pull embeddinggemma`, then `memex index --vectors` (one vector per wiki page, kept in the machine-local `.memex/vectors.json`).
-2. Compare on your own vault before switching: add queries to `meta/audit/search-benchmark.tsv` (`query<TAB>page title<TAB>kind`, with `-` as the page for a query the wiki can't answer), and `memex audit` reports both engines' top-1 and top-3 hits, no-answer queries answered anyway, and median and p95 time. Try one query with `memex search --engine hybrid <terms>`.
+**Hybrid search (optional).** `memex search` ranks by keywords (BM25). It can also rank by meaning and add up the two scores (70% meaning, 30% keywords, each scaled to 0–1 for the query), so a paraphrase finds a page that shares none of its words. `memex brief` ranks the same way. The embeddings come from a model on this machine through [Ollama](https://ollama.com); the URL must be `localhost`, so no page text or query leaves it.
+1. `ollama pull embeddinggemma`, then `memex index --vectors` (a vector for each page's opening, section and stored question, and for new captures, kept in the machine-local `.memex/vectors.json`).
+2. Compare on your own vault before switching: add queries to `meta/audit/search-benchmark.tsv` (`query<TAB>page title<TAB>kind`, with `-` as the page for a query the wiki can't answer), and `memex audit` reports both engines' top-1 and top-3 hits and their median and p95 time. Try one query with `memex search --engine hybrid <terms>`.
 3. If hybrid finds what keywords miss, loses nothing and is fast enough, set `"search": {"engine": "hybrid"}` in `.memex/vault.json`.
 
-Whenever the model can't be reached, returns invalid embeddings, or the vector index is out of date, search says so on stderr and returns the keyword results. Exact titles and aliases still come first, superseded and archived pages go below current ones, and a warning flags weak matches or a missing qualifier. A named page shown for context may lack the requested detail. Recall and the capture duplicate gate always use keywords.
+Search embeds new and changed pages itself. When the model can't be reached, returns invalid embeddings or needs longer than `search.timeout`, search says so on stderr and returns the keyword results. Exact titles and aliases still come first, and superseded and archived pages go below current ones. Recall and the capture duplicate gate always use keywords.
 
 ## How it works
 
@@ -361,10 +363,10 @@ Works the same in every agent, in any folder, and in your shell.
 | `memex review [--limit N] [--json]` | List conflicts, citation problems and changed inputs. Defaults to 20 rows, as does impact. |
 | `memex basis "<page>" "<another page>" [--json]` | Print stable frontmatter for a saved answer. |
 | `memex audit --benchmark-only [--json]` | Compare discovery, prompt suggestions, cited evidence and no-answer cases on your own questions. |
-| `memex search <terms> [--in all] [--json] [--engine keyword\|hybrid]` | BM25-ranked search: title and aliases first, then summary, headings, body (`--in all` adds raw sources, journal, notes); `hybrid` also ranks wiki pages by meaning (see *Hybrid search*) |
+| `memex search <terms> [--in all] [--json] [--engine keyword\|hybrid]` | BM25-ranked search: title and aliases count most, then summary and stored questions, headings, body (`--in all` adds raw sources, journal, notes); `hybrid` also ranks wiki pages and captures by meaning (see *Hybrid search*) |
 | `memex read "<Page>"` · `memex read "<Page>#<Heading>"` | a page by name, `[[link]]`, alias or path, or just one section |
 | `memex outline "<Page>"` · `memex related "<Page>"` | headings with sizes · backlinks, outlinks, cited sources and pages citing the same sources |
-| `memex capture --title T --domain D --why W` | drop a note (stdin) into `inbox/`; `--action update\|supersede\|delete --target P` queues a change |
+| `memex capture --title T --domain D --why W` | drop a note (stdin) into `inbox/`; `--question Q` (repeatable) adds a question it answers; `--action update\|supersede\|delete --target P` queues a change |
 | `memex file inbox/<f> --domain D [--name N]` | file an inbox item into `raw/<domain>/` (create-only; fixes links if renamed) |
 | `memex rm <path>` | move a wiki/inbox/outputs file to `.trash/` after a backlink check |
 | `memex harvest [--digest ID \| --done ID]` | the recorded sessions waiting for `/harvest`; `--digest` writes one into `inbox/` |
