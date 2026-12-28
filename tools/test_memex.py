@@ -2727,7 +2727,9 @@ class TestSessions(Sandbox):
         listing = self.memex("harvest").stdout
         self.assertIn("claude-s", listing)
         self.assertIn("codex-se", listing)
-        self.assertLess(listing.index("codex-se"), listing.index("claude-s"))  # newest first
+        self.assertLess(listing.index("claude-s"), listing.index("codex-se"))  # oldest first
+        brief = self.memex("ctx", "harvest").stdout
+        self.assertLess(brief.index("claude-s"), brief.index("codex-se"))
         self.assertIn("1 trivial hidden", listing)
         self.assertIn("tiny-ses", self.memex("harvest", "--all").stdout)
         self.assertIn("Sessions to harvest: 2", self.memex("ctx", "harvest").stdout)

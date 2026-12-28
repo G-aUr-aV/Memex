@@ -549,7 +549,7 @@ def cmd_harvest(a):
     except (OSError, VaultError) as e:
         fail(str(e))
     h = ml.feature("harvest", v)
-    pending = [r for r in reversed(sessions.load(v)) if not r["harvested"]]
+    pending = [r for r in sessions.load(v) if not r["harvested"]]
     rows, trivial = [], []
     for r in pending:
         d = sessions.digest(r.get("transcript_path"))
@@ -571,7 +571,7 @@ def cmd_harvest(a):
         print("Nothing to harvest." + (f" ({len(trivial)} trivial session(s); memex harvest --all lists them, "
                                         "--skip-trivial clears them.)" if trivial else ""))
         return
-    print(f"{len(rows)} session(s) to harvest, newest first" +
+    print(f"{len(rows)} session(s) to harvest, oldest first" +
           (f"; {len(trivial)} trivial hidden (--all shows them)" if trivial and not a.all else "") + ":")
     for r, d in rows[:a.limit]:
         first = (d["prompts"][0] if d["prompts"] else "").replace("\n", " ")[:80]

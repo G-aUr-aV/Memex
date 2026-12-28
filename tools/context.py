@@ -96,7 +96,7 @@ def harvest(limit=15):
     import sessions
     from memexlib import feature
     minimum = int(feature("harvest", ROOT)["min_tool_calls"])
-    pending = [r for r in reversed(sessions.load(ROOT)) if not r["harvested"]]  # newest first
+    pending = [r for r in sessions.load(ROOT) if not r["harvested"]]
     rows = [(r, sessions.digest(r.get("transcript_path"))) for r in pending]
     real = [(r, d) for r, d in rows if sessions.worthwhile(d, minimum)]
     print(f"Sessions to harvest: {len(real)} (plus {len(rows) - len(real)} trivial or missing)" if rows
