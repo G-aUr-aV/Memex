@@ -8,7 +8,7 @@ allowed-tools: Bash(memex *)
 
 !`memex ctx harvest`
 
-Limit: $ARGUMENTS (default 10 sessions per run, newest first). Work without asking, then give one summary.
+Limit: $ARGUMENTS (default 10 sessions per run, oldest first, so newer facts land last). Work without asking, then give one summary.
 
 1. **Triage once.** Run `memex harvest --skip-trivial` then `memex harvest --skip-captured`. The first skips missing and low-activity sessions while retaining detected edits, commits, decision and privacy cues, memory requests and attempted captures. The second requires a single owner turn and an inbox receipt for every detected capture. Failed captures, interrupted calls and multi-turn sessions still need review.
 2. **Refresh with `memex ctx harvest`.** Work through the remaining sessions serially. Leave unparsed transcripts pending and report them. Use the entire identifier shown. For resumed sessions, check prior captures and sources first. When `--digest` names earlier digests of the session, compile only what the new digest adds.

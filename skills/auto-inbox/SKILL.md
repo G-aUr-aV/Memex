@@ -54,7 +54,7 @@ Show the decision table (item · domain · decision · reason · page plan), the
 - Record the individual paths this batch creates or modifies. If a file you're about to write changed since you read it, unexpected changes appear, or `memex commit` reports another writer, stop and report. Never stash, reset or force anything to make a run pass.
 
 ## 4. Catch up
-- **Sessions.** Take up to 4 of the sessions to harvest, newest first, through `/harvest` steps 1 and 2, within the limits and page rules above. If one needs the owner's judgment, leave its digest in inbox/ with the reason. Mark every session you took as done, so the next run moves on.
+- **Sessions.** Take up to 4 of the sessions to harvest, oldest first, through `/harvest` steps 1 and 2, within the limits and page rules above. If one needs the owner's judgment, leave its digest in inbox/ with the reason. Mark every session you took as done, so the next run moves on.
 - **Questions.** To each page the context lists without questions, add `questions:` (AGENTS.md → *Page conventions*) that its text answers. Change nothing else on it, `updated` included.
 
 ## 5. Finish
